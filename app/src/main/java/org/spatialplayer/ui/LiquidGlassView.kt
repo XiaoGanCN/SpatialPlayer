@@ -14,16 +14,32 @@ class LiquidGlassView @JvmOverloads constructor(
     context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0,
 ) : LinearLayout(context, attrs, defStyleAttr) {
     var cornerRadiusPx = dp(28f)
+        set(value) { if (field != value) { field = value; styleDirty = true; outlineW = -1; invalidateOutline() } }
     var bevelWidthPx = dp(18f)
+        set(value) { if (field != value) { field = value; styleDirty = true } }
     var refractionPx = dp(12f)
+        set(value) { if (field != value) { field = value; styleDirty = true } }
     var refractionFalloff = 1.6f
+        set(value) { if (field != value) { field = value; styleDirty = true } }
     var dispersionStrength = .10f
+        set(value) { if (field != value) { field = value; styleDirty = true } }
     var blurRadiusPx = dp(12f)
+        set(value) { if (field != value) { field = value; styleDirty = true } }
     var specularStrength = 1f
+        set(value) { if (field != value) { field = value; styleDirty = true } }
     var saturation = 1.06f
+        set(value) { if (field != value) { field = value; styleDirty = true } }
     var tintColor = 0x18FFFFFF
+        set(value) { if (field != value) { field = value; styleDirty = true } }
     var glassTintColor = 0x00000000
+        set(value) { if (field != value) { field = value; styleDirty = true } }
     var dimAmount = 0f
+        set(value) { if (field != value) { field = value; styleDirty = true } }
+    private var styleDirty = true
+    private val outlineRect = android.graphics.RectF()
+    private val outlinePath = android.graphics.Path()
+    private var outlineW = -1
+    private var outlineH = -1
     private val glass = GlassDrawable(this).apply {
         callback = object : android.graphics.drawable.Drawable.Callback {
             override fun invalidateDrawable(who: android.graphics.drawable.Drawable) { invalidate() }
@@ -37,9 +53,21 @@ class LiquidGlassView @JvmOverloads constructor(
         set(value) { video.source = value; if (isAttachedToWindow) start() }
     init {
         setWillNotDraw(false)
+        // Allow pressed child buttons inside the capsule to expand into our padding instead of
+        // clipping at the inner padding edge, while clipToOutline still bounds to the capsule.
+        clipChildren = false
+        clipToPadding = false
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                outline.setPath(SmoothCorners.path(android.graphics.RectF(0f,0f,width.toFloat(),height.toFloat()),cornerRadiusPx))
+                val w = view.width
+                val h = view.height
+                if (w != outlineW || h != outlineH) {
+                    outlineW = w
+                    outlineH = h
+                    outlineRect.set(0f, 0f, w.toFloat(), h.toFloat())
+                    SmoothCorners.path(outlineRect, cornerRadiusPx, outlinePath)
+                }
+                outline.setPath(outlinePath)
             }
         }
         clipToOutline = true
@@ -77,10 +105,13 @@ class LiquidGlassView @JvmOverloads constructor(
     }
     override fun draw(canvas: Canvas) { if (!GlassBackdrop.capturing) super.draw(canvas) }
     override fun onDraw(canvas: Canvas) {
-        glass.style = GlassStyle(cornerRadiusPx = cornerRadiusPx, bevelWidthPx = bevelWidthPx,
-            refractionPx = refractionPx, falloff = refractionFalloff, dispersion = dispersionStrength,
-            specularStrength = specularStrength, saturation = saturation, blurRadiusPx = blurRadiusPx,
-            tint = tintColor, adaptiveTint = dimAmount == 0f, body = glassTintColor, dimAmount = dimAmount)
+        if (styleDirty) {
+            styleDirty = false
+            glass.style = GlassStyle(cornerRadiusPx = cornerRadiusPx, bevelWidthPx = bevelWidthPx,
+                refractionPx = refractionPx, falloff = refractionFalloff, dispersion = dispersionStrength,
+                specularStrength = specularStrength, saturation = saturation, blurRadiusPx = blurRadiusPx,
+                tint = tintColor, adaptiveTint = dimAmount == 0f, body = glassTintColor, dimAmount = dimAmount)
+        }
         glass.draw(canvas)
         super.onDraw(canvas)
     }

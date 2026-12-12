@@ -187,8 +187,13 @@ class MainActivity : AppCompatActivity() {
         handleViewIntent(intent)
     }
 
+    private var scanJob: kotlinx.coroutines.Job? = null
+    private var activeDialog: android.app.Dialog? = null
+
     override fun onResume() {
         super.onResume()
+        applyAmbientSetting()
+        updateCapabilityLine()
         if (::adapter.isInitialized) adapter.resumePreviews()
         // Debug builds only: lets `tools/verify-poweramp.sh` drive this instance's Poweramp fold and
         // refresh, because the bug it guards lived in the wiring between the two and a probe with a
@@ -207,6 +212,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        scanJob?.cancel()
+        activeDialog?.let { if (it.isShowing) runCatching { it.dismiss() } }
+        activeDialog = null
         // Unregistered here rather than in onPause for the same reason the player's probe is: a
         // probe that briefly covers the library must not lose its hook, and a destroyed activity
         // must not keep its view tree reachable through one.
@@ -236,7 +244,7 @@ class MainActivity : AppCompatActivity() {
         // The grant is per-URI and lives on the intent, so it has to be taken explicitly; without it
         // the provider throws SecurityException when the player opens the stream.
         runCatching {
-            intent.data?.let { grantUriPermission(packageName, it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            grantUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
         lifecycleScope.launch {
@@ -293,6 +301,14 @@ class MainActivity : AppCompatActivity() {
         binding.fileList.adapter = adapter
         binding.fileList.itemAnimator = null
         binding.listTopFade.sourceView = binding.fileList
+        binding.fileList.addOnScrollListener(object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: androidx.recyclerview.widget.RecyclerView, dx: Int, dy: Int) {
+                if (dx != 0 || dy != 0) {
+                    binding.listTopFade.invalidateContent()
+                    org.spatialplayer.ui.GlassBackdrop.invalidateRegion(recyclerView)
+                }
+            }
+        })
     }
 
     /**
@@ -345,9 +361,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreFolderGrant() {
-        val stored = prefs.getString(PREF_FOLDER_URI, null)
-            ?: getSharedPreferences(LEGACY_FOLDER_PREFERENCES, MODE_PRIVATE).getString(PREF_FOLDER_URI, null)
-                ?.also { prefs.edit().putString(PREF_FOLDER_URI, it).apply() }
+        var stored = prefs.getString(PREF_FOLDER_URI, null)
+        if (stored == null && !prefs.getBoolean(PREF_FOLDER_MIGRATED, false)) {
+            stored = getSharedPreferences(LEGACY_FOLDER_PREFERENCES, MODE_PRIVATE).getString(PREF_FOLDER_URI, null)
+            prefs.edit()
+                .putBoolean(PREF_FOLDER_MIGRATED, true)
+                .apply { if (stored != null) putString(PREF_FOLDER_URI, stored) }
+                .apply()
+        }
         scopedFolderUri = stored?.let { runCatching { Uri.parse(it) }.getOrNull() }
     }
 
@@ -364,8 +385,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refresh() {
+        scanJob?.cancel()
         setScanning(true)
-        lifecycleScope.launch {
+        scanJob = lifecycleScope.launch {
             val collected = ArrayList<FileEntry>()
 
             val granted = ContextCompat.checkSelfPermission(
@@ -386,13 +408,15 @@ class MainActivity : AppCompatActivity() {
             // rows, so `entries.clear()` inside `publish` took every Poweramp row with it. Re-reading
             // rather than re-appending the cached rows is deliberate - "refresh" should pick up music
             // added since, and it converges even if a cheap lossless merge would be enough.
-            if (powerampLoaded) {
-                val result = poweramp.readLibrary()
-                powerampEntries = result.entries
-                if (result.entries.isEmpty()) {
-                    // An empty answer means the read failed, not that the library is empty; see
-                    // loadPowerampLibrary. Leaving the flag set would hide the fold's retry path.
-                    powerampLoaded = false
+            if (powerampLoaded || folded == Fold.POWERAMP) {
+                val audioGranted = ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.READ_MEDIA_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (audioGranted) {
+                    val result = poweramp.readLibrary()
+                    powerampEntries = result.entries
+                    powerampLoaded = result.entries.isNotEmpty()
                 }
             }
 
@@ -419,8 +443,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        scanJob?.cancel()
         setScanning(true)
-        lifecycleScope.launch {
+        scanJob = lifecycleScope.launch {
             val result = poweramp.readLibrary()
             if (result.entries.isEmpty()) showToast(result.status)
             Log.i(tag, "poweramp read: entries=${result.entries.size} status=${result.status}")
@@ -474,7 +499,6 @@ class MainActivity : AppCompatActivity() {
     /** Switch the stable collection list without moving the primary file action. */
     private fun setFold(target: Fold, animate: Boolean) {
         folded = target
-        prefs.edit().putString(KEY_FOLDED, folded.name).apply()
         binding.buttonLibrary.tag = if (folded == Fold.LIBRARY) R.id.glass_role_button_active else R.id.glass_role_button
         binding.buttonPoweramp.tag = if (folded == Fold.POWERAMP) R.id.glass_role_button_active else R.id.glass_role_button
         GlassInstaller.apply(binding.actionBar)
@@ -557,6 +581,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSpatialSummary() {
+        if (activeDialog?.isShowing == true) return
         val spatial = DeviceCapabilities.spatialSnapshot(this)
         val dialog = android.app.Dialog(this, R.style.Theme_SpatialPlayer_Glass)
         val panel = org.spatialplayer.ui.GlassSheetLayout(this, "Audio output", { dialog.dismiss() })
@@ -585,9 +610,11 @@ class MainActivity : AppCompatActivity() {
             setTag(R.id.glass_role,R.id.glass_role_button_active)
             setOnClickListener { runCatching { startActivity(Intent(Settings.ACTION_SOUND_SETTINGS)) } }
         },android.widget.LinearLayout.LayoutParams(-1,dp(48)).apply { topMargin=dp(8) })
-        dialog.setContentView(panel);dialog.show()
-        org.spatialplayer.ui.GlassTheme.configureSheet(dialog,minOf(dp(660),(resources.displayMetrics.heightPixels*.78f).toInt()))
-        GlassInstaller.apply(panel)
+        activeDialog = dialog
+        dialog.setOnDismissListener { if (activeDialog === dialog) activeDialog = null }
+        org.spatialplayer.ui.GlassTheme.setSheetContent(dialog, panel)
+        org.spatialplayer.ui.GlassTheme.configureSheet(dialog, minOf(dp(660), (resources.displayMetrics.heightPixels * .78f).toInt()))
+        org.spatialplayer.ui.GlassTheme.showSheet(dialog, panel)
     }
 
     // ------------------------------------------------------------------ helpers
@@ -597,6 +624,7 @@ class MainActivity : AppCompatActivity() {
             Intent(this, PlayerActivity::class.java)
                 .setAction(Intent.ACTION_VIEW)
                 .setData(entry.uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 .putExtra(PlayerActivity.EXTRA_DISPLAY_NAME, entry.displayName)
                 .putExtra(PlayerActivity.EXTRA_MIME_TYPE, entry.mimeType)
                 .putExtra(PlayerActivity.EXTRA_ARTIST, entry.artist)
@@ -671,6 +699,7 @@ class MainActivity : AppCompatActivity() {
 
         // The former Activity-scoped file survives application updates; migrate only its folder URI.
         private const val LEGACY_FOLDER_PREFERENCES = "com.gan.spatialplayer.MainActivity"
+        private const val PREF_FOLDER_MIGRATED = "scoped_folder_migrated"
         const val PREF_FOLDER_URI = "scoped_folder_uri"
 
         const val KEY_FOLDED = "folded_library"

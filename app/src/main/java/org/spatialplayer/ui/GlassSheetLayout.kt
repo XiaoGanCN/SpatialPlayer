@@ -41,11 +41,27 @@ internal class GlassSheetLayout(context:Context,label:String,close:()->Unit,back
     private val footer=FrameLayout(context).apply {visibility=GONE;setPadding(dp(16),0,dp(16),dp(16))}
     private val body=FrameLayout(context)
     var adaptToSpace:((width:Int,height:Int)->Boolean)?=null
+    private val outlineRect = RectF()
+    private val outlinePath = android.graphics.Path()
+    private var outlineW = -1
+    private var outlineH = -1
     init {
         orientation=VERTICAL;id=R.id.sheet_panel
         setTag(R.id.glass_role,R.id.glass_role_sheet)
         setBackgroundResource(R.drawable.bg_glass_panel)
-        outlineProvider=object:ViewOutlineProvider(){override fun getOutline(view:View,outline:Outline){outline.setPath(SmoothCorners.path(RectF(0f,0f,width.toFloat(),height.toFloat()),dp(30).toFloat()))}}
+        outlineProvider=object:ViewOutlineProvider(){
+            override fun getOutline(view:View,outline:Outline){
+                val w = view.width
+                val h = view.height
+                if (w != outlineW || h != outlineH) {
+                    outlineW = w
+                    outlineH = h
+                    outlineRect.set(0f, 0f, w.toFloat(), h.toFloat())
+                    SmoothCorners.path(outlineRect, dp(30).toFloat(), outlinePath)
+                }
+                outline.setPath(outlinePath)
+            }
+        }
         clipToOutline=true
         header.addView(View(context).apply {background=GlassTheme.surface(context,3f,true)},LayoutParams(dp(36),dp(4)).apply {gravity=Gravity.CENTER_HORIZONTAL;topMargin=dp(10);bottomMargin=dp(6)})
         val row=LinearLayout(context).apply {gravity=Gravity.CENTER_VERTICAL;setPadding(dp(16),dp(4),dp(16),dp(12))}
@@ -77,7 +93,16 @@ internal class GlassSheetLayout(context:Context,label:String,close:()->Unit,back
     }
     /** Keep the visible page attached while replacement materials compose and record. */
     fun replaceContent(resetScroll:Boolean=false,build:(LinearLayout)->Unit) {
-        if(!isAttachedToWindow || published.childCount==0) {content.removeAllViews();build(content);return}
+        if(!isAttachedToWindow || published.childCount==0) {
+            pending?.let { pages.removeView(it) }
+            pending = null
+            transitionPending = false
+            content.removeAllViews()
+            build(content)
+            if (resetScroll) scroll.scrollTo(0, 0)
+            fade.invalidateContent()
+            return
+        }
         val generation=++pageGeneration
         pending?.let {pages.removeView(it)}
         val old=published
@@ -90,9 +115,22 @@ internal class GlassSheetLayout(context:Context,label:String,close:()->Unit,back
         GlassInstaller.apply(next)
         val publish=object:Runnable {
             override fun run() {
-                if(generation!=pageGeneration || !next.isAttachedToWindow)return
-                if(!next.isLaidOut || next.width==0 || next.height==0) {next.postOnAnimation(this);return}
-                org.spatialplayer.ui.backdrop.NativeBackdropRenderer.prepareTree(next)
+                if(generation!=pageGeneration || !next.isAttachedToWindow) {
+                    if (pending === next) {
+                        pages.removeView(next)
+                        pending = null
+                        content = published
+                        transitionPending = false
+                    }
+                    return
+                }
+                if(body.visibility==VISIBLE && (!next.isLaidOut || next.width==0 || next.height==0)) {
+                    next.postOnAnimation(this)
+                    return
+                }
+                if (next.width > 0 && next.height > 0) {
+                    org.spatialplayer.ui.backdrop.NativeBackdropRenderer.prepareTree(next)
+                }
                 // Publish a complete material page atomically; avoid blending two frosted scenes.
                 old.visibility=GONE;next.alpha=1f
                 pages.removeView(old);published=next;pending=null;transitionPending=false
@@ -101,6 +139,14 @@ internal class GlassSheetLayout(context:Context,label:String,close:()->Unit,back
             }
         }
         next.post {next.postOnAnimation(publish)}
+    }
+    override fun onDetachedFromWindow() {
+        pageGeneration++
+        pending?.let { pages.removeView(it) }
+        pending = null
+        content = published
+        transitionPending = false
+        super.onDetachedFromWindow()
     }
     fun configureHeader(label:String,close:()->Unit,back:(()->Unit)?) {
         title.text=label;closeAction=close;backAction=back

@@ -34,6 +34,25 @@ object GlassInstaller {
                 fallbackFill = 0x32FFFFFF,
             )
         },
+        R.id.glass_role_chip to Role { ctx ->
+            GlassStyle(
+                cornerRadiusPx = dp(ctx, 1000f),
+                blurRadiusPx = dp(ctx, 2.5f),
+                tint = 0x16FFFFFF,
+                fallbackFill = 0x22FFFFFF,
+            )
+        },
+        R.id.glass_role_chip_active to Role { ctx ->
+            GlassStyle(
+                cornerRadiusPx = dp(ctx, 1000f),
+                blurRadiusPx = dp(ctx, 2.5f),
+                tint = 0x20FFFFFF,
+                body = 0x800A84FF.toInt(),
+                adaptiveTint = false,
+                specularStrength = 1f,
+                fallbackFill = 0x32FFFFFF,
+            )
+        },
         R.id.glass_role_bar to Role { ctx ->
             GlassStyle(
                 cornerRadiusPx = dp(ctx, 30f),
@@ -133,10 +152,11 @@ object GlassInstaller {
         // Native spring scaling expands past the hit rectangle. Keep scroll/sheet clips,
         // while letting buttons draw through ordinary row/column padding.
         var parent=view.parent as? ViewGroup
-        while(parent!=null && !parent.clipToOutline && parent !is android.widget.ScrollView &&
+        while(parent!=null && parent !is android.widget.ScrollView &&
             parent !is android.widget.HorizontalScrollView && parent !is androidx.core.widget.NestedScrollView &&
             parent !is androidx.recyclerview.widget.RecyclerView) {
             parent.clipChildren=false;parent.clipToPadding=false
+            if (parent.clipToOutline) break
             parent=parent.parent as? ViewGroup
         }
         Haptics.attachTo(view)

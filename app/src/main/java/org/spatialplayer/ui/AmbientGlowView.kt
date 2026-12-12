@@ -49,7 +49,23 @@ class AmbientGlowView @JvmOverloads constructor(
     private var animatedLeft = Color.TRANSPARENT
     private var animatedRight = Color.TRANSPARENT
 
-    private var colorAnimator: ValueAnimator? = null
+    private var fromTop = Color.TRANSPARENT
+    private var fromBottom = Color.TRANSPARENT
+    private var fromLeft = Color.TRANSPARENT
+    private var fromRight = Color.TRANSPARENT
+    private val decelerate = DecelerateInterpolator()
+    private val colorAnimator: ValueAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = DURATION_MS
+        interpolator = decelerate
+        addUpdateListener { animator ->
+            val t = animator.animatedFraction
+            animatedTop = blend(fromTop, topColor, t)
+            animatedBottom = blend(fromBottom, bottomColor, t)
+            animatedLeft = blend(fromLeft, leftColor, t)
+            animatedRight = blend(fromRight, rightColor, t)
+            invalidate()
+        }
+    }
 
     /** 0 = fully off, 1 = full strength. */
     var intensity: Float = 1f
@@ -64,7 +80,11 @@ class AmbientGlowView @JvmOverloads constructor(
         set(value) {
             field = value
             if (!value) {
-                colorAnimator?.cancel()
+                colorAnimator.cancel()
+                topColor = Color.TRANSPARENT
+                bottomColor = Color.TRANSPARENT
+                leftColor = Color.TRANSPARENT
+                rightColor = Color.TRANSPARENT
                 animatedTop = Color.TRANSPARENT
                 animatedBottom = Color.TRANSPARENT
                 animatedLeft = Color.TRANSPARENT
@@ -94,44 +114,37 @@ class AmbientGlowView @JvmOverloads constructor(
     fun setEdgeColors(top: Int, bottom: Int, left: Int, right: Int) {
         if (!glowEnabled) return
         colorUpdates++
+        if (top == topColor && bottom == bottomColor && left == leftColor && right == rightColor) return
         topColor = top
         bottomColor = bottom
         leftColor = left
         rightColor = right
+        if (!isShown || windowVisibility != VISIBLE) {
+            animatedTop = top
+            animatedBottom = bottom
+            animatedLeft = left
+            animatedRight = right
+            return
+        }
         startColorAnimation()
     }
 
     private fun startColorAnimation() {
-        colorAnimator?.cancel()
-        val fromTop = animatedTop
-        val fromBottom = animatedBottom
-        val fromLeft = animatedLeft
-        val fromRight = animatedRight
-        val toTop = topColor
-        val toBottom = bottomColor
-        val toLeft = leftColor
-        val toRight = rightColor
-
-        colorAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = DURATION_MS
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { animator ->
-                val t = animator.animatedFraction
-                animatedTop = blend(fromTop, toTop, t)
-                animatedBottom = blend(fromBottom, toBottom, t)
-                animatedLeft = blend(fromLeft, toLeft, t)
-                animatedRight = blend(fromRight, toRight, t)
-                invalidate()
-            }
-            start()
-        }
+        colorAnimator.cancel()
+        fromTop = animatedTop
+        fromBottom = animatedBottom
+        fromLeft = animatedLeft
+        fromRight = animatedRight
+        colorAnimator.start()
     }
 
     private fun blend(from: Int, to: Int, t: Float): Int {
+        val a = (Color.alpha(from) + (Color.alpha(to) - Color.alpha(from)) * t).toInt()
         val r = (Color.red(from) + (Color.red(to) - Color.red(from)) * t).toInt()
         val g = (Color.green(from) + (Color.green(to) - Color.green(from)) * t).toInt()
         val b = (Color.blue(from) + (Color.blue(to) - Color.blue(from)) * t).toInt()
-        return Color.rgb(
+        return Color.argb(
+            a.coerceIn(0, 255),
             r.coerceIn(0, 255),
             g.coerceIn(0, 255),
             b.coerceIn(0, 255),
@@ -153,10 +166,7 @@ class AmbientGlowView @JvmOverloads constructor(
                 canvas = canvas,
                 fromY = rect.top.toFloat(),
                 toY = (rect.top - fade).coerceAtLeast(0f),
-                bands = BandSet(
-                    nearColor = animatedTop,
-                    farColor = Color.BLACK,
-                ),
+                nearColor = animatedTop,
                 alpha = alpha,
                 horizontal = true,
             )
@@ -169,10 +179,7 @@ class AmbientGlowView @JvmOverloads constructor(
                 canvas = canvas,
                 fromY = rect.bottom.toFloat(),
                 toY = (rect.bottom + fade).coerceAtMost(height.toFloat()),
-                bands = BandSet(
-                    nearColor = animatedBottom,
-                    farColor = Color.BLACK,
-                ),
+                nearColor = animatedBottom,
                 alpha = alpha,
                 horizontal = true,
             )
@@ -185,10 +192,7 @@ class AmbientGlowView @JvmOverloads constructor(
                 canvas = canvas,
                 fromY = rect.left.toFloat(),
                 toY = (rect.left - fade).coerceAtLeast(0f),
-                bands = BandSet(
-                    nearColor = animatedLeft,
-                    farColor = Color.BLACK,
-                ),
+                nearColor = animatedLeft,
                 alpha = alpha,
                 horizontal = false,
             )
@@ -201,17 +205,12 @@ class AmbientGlowView @JvmOverloads constructor(
                 canvas = canvas,
                 fromY = rect.right.toFloat(),
                 toY = (rect.right + fade).coerceAtMost(width.toFloat()),
-                bands = BandSet(
-                    nearColor = animatedRight,
-                    farColor = Color.BLACK,
-                ),
+                nearColor = animatedRight,
                 alpha = alpha,
                 horizontal = false,
             )
         }
     }
-
-    private class BandSet(val nearColor: Int, val farColor: Int)
 
     /**
      * Draws one gradient band.
@@ -223,13 +222,15 @@ class AmbientGlowView @JvmOverloads constructor(
         canvas: Canvas,
         fromY: Float,
         toY: Float,
-        bands: BandSet,
+        nearColor: Int,
         alpha: Int,
         horizontal: Boolean,
     ) {
         if (fromY == toY) return
-        val near = withAlpha(bands.nearColor, alpha)
-        val far = withAlpha(bands.farColor, 0)
+        val effectiveAlpha = alpha * Color.alpha(nearColor) / 255
+        if (effectiveAlpha <= 0) return
+        val near = withAlpha(nearColor, effectiveAlpha)
+        val far = Color.TRANSPARENT
 
         val shader = if (horizontal) {
             LinearGradient(
@@ -261,9 +262,15 @@ class AmbientGlowView @JvmOverloads constructor(
     private fun withAlpha(color: Int, alpha: Int): Int =
         Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) {
+            colorAnimator.cancel()
+        }
+    }
+
     override fun onDetachedFromWindow() {
-        colorAnimator?.cancel()
-        colorAnimator = null
+        colorAnimator.cancel()
         super.onDetachedFromWindow()
     }
 

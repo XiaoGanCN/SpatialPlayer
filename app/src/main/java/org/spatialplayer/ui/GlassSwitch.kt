@@ -34,11 +34,26 @@ class GlassSwitch(context: Context): CompoundButton(context) {
             if(GlassBackdrop.snapshotting)renderer.drawCached(canvas) else renderer.draw(canvas)
         }
     }
+    private var held = false
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if(!isEnabled)return false
-        if(event.actionMasked==MotionEvent.ACTION_DOWN)parent?.requestDisallowInterceptTouchEvent(true)
+        if (!isEnabled) {
+            if (held) {
+                val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                try { renderer.touch(cancel) } finally { cancel.recycle() }
+                held = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            return false
+        }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            held = true
+            parent?.requestDisallowInterceptTouchEvent(true)
+        }
         renderer.touch(event)
-        if(event.actionMasked==MotionEvent.ACTION_UP || event.actionMasked==MotionEvent.ACTION_CANCEL)parent?.requestDisallowInterceptTouchEvent(false)
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            held = false
+            parent?.requestDisallowInterceptTouchEvent(false)
+        }
         return true
     }
     override fun getAccessibilityClassName():CharSequence="android.widget.Switch"

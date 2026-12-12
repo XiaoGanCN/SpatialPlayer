@@ -66,9 +66,12 @@ class PlayerEngine(
          * as 5.1 instead of having to guess.
          */
         fun onEngineAudioDownmixed(from: Int, to: Int)
+
+        /** Fired whenever [build] replaces the underlying [ExoPlayer] instance. */
+        fun onEnginePlayerChanged(player: ExoPlayer) = Unit
     }
 
-    private val trackSelector = DefaultTrackSelector(context)
+    private var trackSelector: DefaultTrackSelector? = null
 
     var player: ExoPlayer? = null
         private set
@@ -81,7 +84,11 @@ class PlayerEngine(
     }.getOrDefault(DecoderProfile.DEFAULT)
         private set
 
-    /** Set false to let the platform leave audio exactly where the app put it. */
+    /** Spatial routing policy: AUTO (head-tracking devices), ON (override), or OFF (override). */
+    var spatialMode: String = settings.spatialMode
+        private set
+
+    /** Effective spatial audio state (resolved from [spatialMode] and current audio output). */
     var spatialAudioEnabled: Boolean = settings.spatialEnabled
         private set
 
@@ -99,10 +106,15 @@ class PlayerEngine(
     }.getOrDefault(UpmixMode.SURROUND)
         private set
 
+    /** Real-time audio pre-gain in dB (-12 to +18 dB). */
+    var audioPreGainDb: Float = settings.audioPreGainDb
+        private set
+
     /** What the sink is actually built with. */
     private val effectiveUpmixMode: UpmixMode
         get() = if (upmixAdvanced) UpmixMode.ADVANCED else upmixMode
 
+    @Volatile
     private var currentMedia: MediaItem? = null
 
     /** What is loaded right now, so a screen reopening from the notification can avoid a reload. */
@@ -111,6 +123,9 @@ class PlayerEngine(
 
     val currentMediaMime: String?
         get() = currentMedia?.localConfiguration?.mimeType
+
+    val currentMediaTitle: String?
+        get() = currentMedia?.mediaMetadata?.title?.toString()
 
     /**
      * Whether a decoder failure should automatically retry with a different renderer stack.
@@ -163,10 +178,11 @@ class PlayerEngine(
      *
      * `mediaUri` is part of it because a selection only means anything for the item it was made on.
      */
-    private var preferredTextTrack: TextTrackIdentity? = null
+    private var preferredTextTrack: TrackIdentity? = null
+    private var preferredAudioTrack: TrackIdentity? = null
 
-    /** A text track addressed the way a rebuild can re-resolve it; see [preferredTextTrack]. */
-    private data class TextTrackIdentity(
+    /** A track addressed the way a rebuild can re-resolve it; see [preferredTextTrack] / [preferredAudioTrack]. */
+    private data class TrackIdentity(
         val mediaUri: String,
         /** Renderer slot, which is Media3's own index into `Tracks.groups`. */
         val groupIndex: Int,
@@ -187,12 +203,45 @@ class PlayerEngine(
     var onPlayerChanged: (() -> Unit)? = null
 
     private var stereoProcessor: StereoUpmixProcessor? = null
+    private var preGainProcessor: AudioPreGainProcessor? = null
     private var needsStereoProcessorInstall=false
+    private var audioDeviceCallback: android.media.AudioDeviceCallback? = null
     val isStereoUpmixActive: Boolean get() = stereoProcessor?.isActive() == true
+
+    private fun registerAudioRouteCallback() {
+        if (audioDeviceCallback != null) return
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        val cb = object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = refreshAutoSpatialRoute()
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) = refreshAutoSpatialRoute()
+        }
+        audioDeviceCallback = cb
+        am.registerAudioDeviceCallback(cb, android.os.Handler(android.os.Looper.getMainLooper()))
+    }
+
+    private fun unregisterAudioRouteCallback() {
+        val cb = audioDeviceCallback ?: return
+        audioDeviceCallback = null
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
+        runCatching { am.unregisterAudioDeviceCallback(cb) }
+    }
+
+    fun refreshAutoSpatialRoute() {
+        if (spatialMode != SettingsStore.SPATIAL_MODE_AUTO) return
+        val wanted = DeviceCapabilities.shouldAutoEnableSpatial(context)
+        if (wanted != spatialAudioEnabled) {
+            Log.i(TAG, "auto spatial route changed -> enabled=$wanted (${DeviceCapabilities.spatialRouteSummary(context)})")
+            applyEffectiveSpatialAudio(wanted)
+        }
+    }
 
     fun build() {
         needsStereoProcessorInstall=false
         release()
+        if (spatialMode == SettingsStore.SPATIAL_MODE_AUTO) {
+            spatialAudioEnabled = DeviceCapabilities.shouldAutoEnableSpatial(context)
+        }
+        registerAudioRouteCallback()
 
         // Must be decided before the sink exists: a refused channel count fails playback outright
         // rather than degrading, which is what happened with a 7.1 Atmos remux over Bluetooth.
@@ -205,6 +254,7 @@ class PlayerEngine(
             spatialAudioEnabled,
             effectiveUpmixMode,
             upmixMatrix,
+            audioPreGainDb,
         )
         configureRenderers(renderersFactory)
 
@@ -216,10 +266,12 @@ class PlayerEngine(
                 (uri == currentMediaUri && (currentMediaMime == MimeTypes.VIDEO_MP2T ||
                     currentMedia?.mediaMetadata?.title?.toString()?.lowercase()?.let { it.endsWith(".m2ts") || it.endsWith(".mts") } == true))
         }
+        val selector = DefaultTrackSelector(context)
+        trackSelector = selector
         val exo = ExoPlayer.Builder(context, renderersFactory)
             // The 4K HEVC + TrueHD remux exceeds Media3's 500 ms teardown budget on this device.
             .setReleaseTimeoutMs(5_000L)
-            .setTrackSelector(trackSelector)
+            .setTrackSelector(selector)
             // Dolby Vision films carry a valid HDR10 base layer, but Media3 relabels the track
             // `video/dolby-vision` and this device has no decoder for that type - so the track is
             // dropped with no error and the film plays to a black screen. See DolbyVisionFallback.
@@ -239,8 +291,11 @@ class PlayerEngine(
         exo.addListener(playerListener)
         exo.addAnalyticsListener(analyticsListener)
         exo.setTrackSelectionParameters(buildTrackSelectionParameters())
-        stereoProcessor = (renderersFactory as? SpatialRenderersFactory)?.upmixProcessor
+        val spatialFactory = renderersFactory as? SpatialRenderersFactory
+        stereoProcessor = spatialFactory?.upmixProcessor
+        preGainProcessor = spatialFactory?.preGainProcessor
         player = exo
+        listener?.onEnginePlayerChanged(exo)
         onPlayerChanged?.invoke()
     }
 
@@ -376,6 +431,12 @@ class PlayerEngine(
         artist: String? = null,
         album: String? = null,
     ) {
+        if (uri != currentMediaUri) {
+            subtitleConfigurations = emptyList()
+            preferredAudioTrack = null
+            preferredTextTrack = null
+            audioUnderrunCount = 0
+        }
         val builder = MediaItem.Builder().setUri(uri)
         if (mimeType != null) builder.setMimeType(mimeType)
         if (title != null || artist != null || album != null) {
@@ -403,10 +464,12 @@ class PlayerEngine(
                 .build()
             currentMedia = rebuilt
             val position = player?.currentPosition ?: 0L
-            val playing = player?.isPlaying == true
+            val shouldPlay = player?.playWhenReady == true
+            val params = player?.playbackParameters
             player?.setMediaItem(rebuilt, position)
+            if (params != null) player?.playbackParameters = params
             player?.prepare()
-            if (playing) player?.play()
+            if (shouldPlay) player?.play()
         }
     }
 
@@ -433,15 +496,35 @@ class PlayerEngine(
     }
 
     fun release() {
+        unregisterAudioRouteCallback()
         player?.let {
             it.removeListener(playerListener)
             it.removeAnalyticsListener(analyticsListener)
             it.release()
         }
         player = null
+        trackSelector = null
         stereoProcessor = null
+        preGainProcessor = null
         actualVideoDecoder = "—"
         actualAudioDecoder = "—"
+        audioUnderrunCount = 0
+    }
+
+    /** Adjusts audio pre-gain in dB (-12 to +18 dB); applies live without rebuilding when installed. */
+    fun setAudioPreGainDb(db: Float) {
+        val clamped = db.coerceIn(AudioPreGainProcessor.MIN_GAIN_DB, AudioPreGainProcessor.MAX_GAIN_DB)
+        if (kotlin.math.abs(clamped - audioPreGainDb) < 0.05f && (preGainProcessor != null || kotlin.math.abs(clamped) < 0.05f)) {
+            return
+        }
+        audioPreGainDb = clamped
+        settings.audioPreGainDb = clamped
+        val proc = preGainProcessor
+        if (proc != null) {
+            proc.gainDb = clamped
+        } else if (kotlin.math.abs(clamped) >= 0.05f && decoderProfile != DecoderProfile.FFMPEG_ONLY && player != null) {
+            rebuildPreservingState()
+        }
     }
 
     /**
@@ -503,10 +586,28 @@ class PlayerEngine(
      * the app asks for, and the live platform state is shown next to it so the two are never
      * confused.
      */
+    fun setSpatialMode(mode: String) {
+        val normalized = when (mode) {
+            SettingsStore.SPATIAL_MODE_ON, SettingsStore.SPATIAL_MODE_OFF, SettingsStore.SPATIAL_MODE_AUTO -> mode
+            else -> SettingsStore.SPATIAL_MODE_AUTO
+        }
+        spatialMode = normalized
+        settings.spatialMode = normalized
+        val effective = when (normalized) {
+            SettingsStore.SPATIAL_MODE_ON -> true
+            SettingsStore.SPATIAL_MODE_OFF -> false
+            else -> DeviceCapabilities.shouldAutoEnableSpatial(context)
+        }
+        applyEffectiveSpatialAudio(effective)
+    }
+
     fun setSpatialAudioEnabled(enabled: Boolean) {
+        setSpatialMode(if (enabled) SettingsStore.SPATIAL_MODE_ON else SettingsStore.SPATIAL_MODE_OFF)
+    }
+
+    private fun applyEffectiveSpatialAudio(enabled: Boolean) {
         if (enabled == spatialAudioEnabled) return
         spatialAudioEnabled = enabled
-        settings.spatialEnabled = enabled
         if((player?.audioFormat?.channelCount ?: 0)>2) {
             needsStereoProcessorInstall=enabled && stereoProcessor==null && decoderProfile!=DecoderProfile.FFMPEG_ONLY
             // Native surround is bypassing the processor. Update AudioTrack attributes in place;
@@ -518,25 +619,63 @@ class PlayerEngine(
 
     private fun rebuildPreservingState() {
         val position = player?.currentPosition ?: 0L
-        val wasPlaying = player?.isPlaying == true
+        val shouldPlay = player?.playWhenReady == true
+        val params = player?.playbackParameters
         val media = currentMedia
 
         build()
         if (media != null) {
             player?.setMediaItem(media, position)
+            if (params != null) player?.playbackParameters = params
             player?.prepare()
-            if (wasPlaying) player?.play()
+            if (shouldPlay) player?.play()
         }
     }
 
     fun applyPreferredAudioLanguage(language: String) {
         preferredAudioLanguageCode = language
-        player?.setTrackSelectionParameters(buildTrackSelectionParameters())
+        val exo = player ?: return
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .setPreferredAudioLanguage(language)
+            .build()
     }
 
     fun applyPreferredSubtitleLanguage(language: String?) {
         preferredSubtitleLanguageCode = language
-        player?.setTrackSelectionParameters(buildTrackSelectionParameters())
+        val exo = player ?: return
+        val builder = exo.trackSelectionParameters.buildUpon()
+        if (language != null) {
+            builder.setPreferredTextLanguage(language)
+            builder.setSelectUndeterminedTextLanguage(true)
+        } else {
+            builder.setPreferredTextLanguage(null)
+            builder.setSelectUndeterminedTextLanguage(false)
+        }
+        exo.trackSelectionParameters = builder.build()
+    }
+
+    /**
+     * Remembers and selects the exact audio track the user picked, preserving it across rebuilds
+     * without wiping track overrides.
+     */
+    fun applyPreferredAudioTrack(track: MediaTrack, mediaUri: String?) {
+        track.language?.let { preferredAudioLanguageCode = it }
+        val groupIndex = groupIndexOf(track)
+        if (groupIndex != null) {
+            preferredAudioTrack = TrackIdentity(
+                mediaUri = mediaUri.orEmpty(),
+                groupIndex = groupIndex,
+                type = C.TRACK_TYPE_AUDIO,
+                trackIndex = track.trackIndex,
+            )
+        }
+        val exo = player ?: return
+        val targetGroup = groupIndex?.let { exo.currentTracks.groups.getOrNull(it)?.mediaTrackGroup }
+            ?: track.group
+        val builder = exo.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(targetGroup, track.trackIndex))
+        track.language?.let { builder.setPreferredAudioLanguage(it) }
+        exo.trackSelectionParameters = builder.build()
     }
 
     /**
@@ -545,25 +684,19 @@ class PlayerEngine(
      */
     fun applyPreferredTextTrack(track: MediaTrack, mediaUri: String?) {
         val groupIndex = groupIndexOf(track) ?: return
-        preferredTextTrack = TextTrackIdentity(
+        preferredTextTrack = TrackIdentity(
             mediaUri = mediaUri.orEmpty(),
             groupIndex = groupIndex,
             type = C.TRACK_TYPE_TEXT,
             trackIndex = track.trackIndex,
         )
 
-        // Applied straight away, not only from `onTracksChanged`. That callback has usually already
-        // run for this track list by the time the user taps a row - and after a rebuild it always
-        // has - so waiting for the next one left the selection to the language preference, which for
-        // four `eng` tracks means the first of them. That is the reported bug, and it was intermittent
-        // for exactly this reason: whether it worked depended on whether another `onTracksChanged`
-        // happened to follow.
         val exo = player ?: return
         val group = exo.currentTracks.groups.getOrNull(groupIndex) ?: return
         if (group.type != C.TRACK_TYPE_TEXT) return
         if (track.trackIndex >= group.length) return
         if (group.isTrackSelected(track.trackIndex)) return
-        applyTextOverride(exo, group, track.trackIndex)
+        applyTrackOverride(exo, group, track.trackIndex)
     }
 
     /** Forgets the exact selection, e.g. when subtitles are turned off. */
@@ -571,31 +704,15 @@ class PlayerEngine(
         preferredTextTrack = null
     }
 
-    /**
-     * Media3's own index for the group [track] belongs to.
-     *
-     * `TrackSelectionOverride` needs the group *object*, which does not survive a rebuild - the new
-     * player has new group objects. The index does survive, because the renderers are built the same
-     * way and the container is the same, so that is what is remembered.
-     */
     private fun groupIndexOf(track: MediaTrack): Int? {
         val tracks = player?.currentTracks ?: return null
         return tracks.groups.indexOfFirst { it.mediaTrackGroup.id == track.group.id }
             .takeIf { it >= 0 }
     }
 
-    /**
-     * Re-applies the remembered text track against a freshly published track list.
-     *
-     * Called from `onTracksChanged`, which is the first moment the new groups exist. If the identity
-     * no longer resolves - a different item, or a container whose streams moved - the override is not
-     * forced: the language preference already in the parameters is the right fallback, and it is
-     * better to select the first `eng` track than to select nothing at all.
-     */
-    private fun restorePreferredTextTrack(tracks: Tracks) {
-        val identity = preferredTextTrack ?: return
+    private fun restorePreferredTrack(identity: TrackIdentity?, tracks: Tracks) {
+        if (identity == null) return
         val exo = player ?: return
-        // A selection only means anything for the item it was made on.
         if (identity.mediaUri.isNotEmpty() && identity.mediaUri != currentMediaUri?.toString()) return
 
         val group = tracks.groups.getOrNull(identity.groupIndex) ?: return
@@ -603,14 +720,14 @@ class PlayerEngine(
         if (identity.trackIndex >= group.length) return
         if (group.isTrackSelected(identity.trackIndex)) return
 
-        applyTextOverride(exo, group, identity.trackIndex)
+        applyTrackOverride(exo, group, identity.trackIndex)
         Log.i(
             TAG,
-            "restored text track: group ${identity.groupIndex} index ${identity.trackIndex}",
+            "restored track type=${identity.type}: group ${identity.groupIndex} index ${identity.trackIndex}",
         )
     }
 
-    private fun applyTextOverride(
+    private fun applyTrackOverride(
         exo: ExoPlayer,
         group: Tracks.Group,
         trackIndex: Int,
@@ -651,7 +768,7 @@ class PlayerEngine(
             droppedFrames = videoCounters?.droppedBufferCount ?: 0,
             renderedFrames = videoCounters?.renderedOutputBufferCount ?: 0,
             decoderInitCount = (videoCounters?.decoderInitCount ?: 0) + (audioCounters?.decoderInitCount ?: 0),
-            audioUnderruns = 0,
+            audioUnderruns = audioUnderrunCount,
             playerError = exo.playerError?.message,
         )
     }
@@ -715,13 +832,15 @@ class PlayerEngine(
         forcedChannelCap = next
 
         val position = player?.currentPosition ?: 0L
-        val wasPlaying = player?.isPlaying == true
+        val shouldPlay = player?.playWhenReady == true
+        val params = player?.playbackParameters
         val media = currentMedia ?: return false
 
         build()
         player?.setMediaItem(media, position)
+        if (params != null) player?.playbackParameters = params
         player?.prepare()
-        if (wasPlaying) player?.play()
+        if (shouldPlay) player?.play()
 
         lastErrorIsTerminal = false
         listener?.onEngineAudioDownmixed(from = refused, to = next)
@@ -745,14 +864,16 @@ class PlayerEngine(
         val next = fallbackOrder.firstOrNull { it !in fallbackTried } ?: return false
 
         val position = player?.currentPosition ?: 0L
-        val wasPlaying = player?.isPlaying == true
+        val shouldPlay = player?.playWhenReady == true
+        val params = player?.playbackParameters
         val media = currentMedia ?: return false
 
         decoderProfile = next
         build()
         player?.setMediaItem(media, position)
+        if (params != null) player?.playbackParameters = params
         player?.prepare()
-        if (wasPlaying) player?.play()
+        if (shouldPlay) player?.play()
 
         // Built outside the string template: Kotlin cannot contain a nested quoted literal inside
         // an interpolation, and the profile name needs its underscores turned into spaces.
@@ -855,7 +976,8 @@ class PlayerEngine(
         override fun onTracksChanged(tracks: Tracks) {
             // Before the listener, so the UI's first read of `selected` already reflects the restored
             // choice rather than flashing the language's default track.
-            restorePreferredTextTrack(tracks)
+            restorePreferredTrack(preferredAudioTrack, tracks)
+            restorePreferredTrack(preferredTextTrack, tracks)
             listener?.onEngineTracksChanged(tracks)
         }
 
@@ -926,15 +1048,15 @@ class PlayerEngine(
         }
 
         override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
-            listener?.onEngineError("audio sink: ${audioSinkError.message}", audioSinkError)
+            Log.w(TAG, "audio sink error: ${audioSinkError.message}", audioSinkError)
         }
 
         override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {
-            listener?.onEngineError("video codec: ${videoCodecError.message}", videoCodecError)
+            Log.w(TAG, "video codec error: ${videoCodecError.message}", videoCodecError)
         }
 
         override fun onAudioCodecError(eventTime: AnalyticsListener.EventTime, audioCodecError: Exception) {
-            listener?.onEngineError("audio codec: ${audioCodecError.message}", audioCodecError)
+            Log.w(TAG, "audio codec error: ${audioCodecError.message}", audioCodecError)
         }
     }
 
@@ -970,7 +1092,7 @@ class PlayerEngine(
             "mkv" -> MimeTypes.VIDEO_MATROSKA
             "mp4", "m4v" -> MimeTypes.VIDEO_MP4
             "webm" -> MimeTypes.VIDEO_WEBM
-            "ts", "m2ts" -> MimeTypes.VIDEO_MP2T
+            "ts", "m2ts", "mts" -> MimeTypes.VIDEO_MP2T
             "avi" -> MimeTypes.VIDEO_AVI
             "mov" -> "video/quicktime"
             "mpg", "mpeg" -> MimeTypes.VIDEO_MPEG

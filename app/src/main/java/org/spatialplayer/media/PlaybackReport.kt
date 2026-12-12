@@ -26,7 +26,60 @@ object PlaybackReport {
         ffmpegVersion: String,
         outputDevice: String?,
         videoSize: VideoSize?,
+        videoFormat: Format? = null,
+        isHardwareVideo: Boolean = true,
+        audioPreGainDb: Float = 0f,
+        windowBrightness: Float = -1f,
+        windowColorModeLabel: String = "default",
+        brightnessUnified: Boolean = false,
     ): String = buildString {
+        section("HDR MAPPING")
+        val color = videoFormat?.colorInfo
+        val transfer = color?.colorTransfer ?: Format.NO_VALUE
+        val streamIsHdr = transfer == C.COLOR_TRANSFER_ST2084 || transfer == C.COLOR_TRANSFER_HLG
+        val verdict = when {
+            videoFormat == null -> "no video stream"
+            !streamIsHdr -> "SDR stream (standard brightness)"
+            !isHardwareVideo -> "HDR degraded (software decoder outputs SDR)"
+            !hdr.isHdr -> "HDR stream on SDR display"
+            hdr.hdrSdrRatioAvailable && hdr.hdrSdrRatio > 1.05f ->
+                String.format(Locale.US, "Native HDR active (%.2fx brightness headroom)", hdr.hdrSdrRatio)
+            hdr.hdrSdrRatioAvailable ->
+                String.format(Locale.US, "HDR clamped to SDR brightness (%.2fx headroom)", hdr.hdrSdrRatio)
+            else -> "Native HDR SurfaceView active"
+        }
+        row("status", verdict)
+        row("stream transfer", if (transfer != Format.NO_VALUE) colorTransferLabel(transfer) else "unspecified (SDR)")
+        row("color space", colorSpaceLabel(color?.colorSpace ?: Format.NO_VALUE))
+        row("color range", colorRangeLabel(color?.colorRange ?: Format.NO_VALUE))
+        if (color != null && color.lumaBitdepth > 0) {
+            row("bit depth", "${color.lumaBitdepth}-bit")
+        }
+        parseHdrStaticInfo(color?.hdrStaticInfo)?.let { staticInfo ->
+            row("mastering peak", staticInfo.mastering)
+            row("content light", staticInfo.contentLight)
+        }
+        row(
+            "hdr/sdr headroom",
+            if (hdr.hdrSdrRatioAvailable) String.format(Locale.US, "%.2fx", hdr.hdrSdrRatio) else "unavailable",
+        )
+        row("window color mode", windowColorModeLabel)
+        row(
+            "window brightness",
+            when {
+                windowBrightness >= 0f -> String.format(Locale.US, "manual %.0f%% (override)", windowBrightness * 100f)
+                brightnessUnified -> "system unified"
+                else -> "system auto"
+            },
+        )
+        row("hdr conversion", hdr.conversionModeLabel)
+        DolbyVisionFallback.lastFormatNote?.let { row("hdr pipeline", it) }
+        if (streamIsHdr && isHardwareVideo && hdr.hdrSdrRatioAvailable && hdr.hdrSdrRatio <= 1.05f) {
+            note("HDR brightness boost is currently 1.0x. Check system brightness, reset manual brightness override in Playback, or check thermal/display HDR mode.")
+        } else if (streamIsHdr && windowBrightness >= 0f) {
+            note("Manual window brightness override is active; resetting to system auto in Playback may restore full HDR peak luminance.")
+        }
+
         section("PLAYBACK")
         row("state", stateLabel(sample.state))
         row("position", timecode(sample.positionMs))
@@ -63,6 +116,11 @@ object PlaybackReport {
             },
         )
         row("sample rate", if (sample.audioSampleRate > 0) "${sample.audioSampleRate} Hz" else "—")
+        row(
+            "pre-gain",
+            if (kotlin.math.abs(audioPreGainDb) < 0.05f) "0.0 dB (unity)"
+            else String.format(Locale.US, "%+.1f dB", audioPreGainDb),
+        )
         row("underruns", "${sample.audioUnderruns}")
         row("output", outputDevice ?: "—")
 
@@ -185,6 +243,43 @@ object PlaybackReport {
         C.COLOR_TRANSFER_ST2084 -> "PQ (HDR10)"
         C.COLOR_TRANSFER_HLG -> "HLG"
         else -> "transfer-$transfer"
+    }
+
+    private fun colorSpaceLabel(space: Int): String = when (space) {
+        C.COLOR_SPACE_BT709 -> "BT.709"
+        C.COLOR_SPACE_BT601 -> "BT.601"
+        C.COLOR_SPACE_BT2020 -> "BT.2020"
+        else -> "unspecified"
+    }
+
+    private fun colorRangeLabel(range: Int): String = when (range) {
+        C.COLOR_RANGE_LIMITED -> "limited (TV)"
+        C.COLOR_RANGE_FULL -> "full (PC)"
+        else -> "unspecified"
+    }
+
+    private data class HdrStaticSummary(val mastering: String, val contentLight: String)
+
+    /** Parses CTA-861.3 Type-1 static HDR metadata (25-byte block). */
+    private fun parseHdrStaticInfo(bytes: ByteArray?): HdrStaticSummary? {
+        if (bytes == null || bytes.size < 25) return null
+        fun u16(offset: Int): Int =
+            (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+        val maxMasterNits = u16(17)
+        val minMasterNits = u16(19) / 10_000f
+        val maxCll = u16(21)
+        val maxFall = u16(23)
+        val mastering = if (maxMasterNits > 0) {
+            String.format(Locale.US, "%d nits (min %.4f)", maxMasterNits, minMasterNits)
+        } else {
+            "unspecified"
+        }
+        val contentLight = if (maxCll > 0 || maxFall > 0) {
+            "MaxCLL $maxCll · MaxFALL $maxFall nits"
+        } else {
+            "unspecified"
+        }
+        return HdrStaticSummary(mastering, contentLight)
     }
 
     /** Whether a format carries an HDR transfer function, for the HDR badge. */

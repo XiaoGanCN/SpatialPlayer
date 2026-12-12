@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -67,9 +68,14 @@ fun LiquidToggle(
     val density = LocalDensity.current
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
     val dragWidth = with(density) { 20f.dp.toPx() }
+    val liveSelected by rememberUpdatedState(selected)
+    val liveOnSelect by rememberUpdatedState(onSelect)
+    val liveIsLtr by rememberUpdatedState(isLtr)
+    val liveDragWidth by rememberUpdatedState(dragWidth)
     val animationScope = rememberCoroutineScope()
     var didDrag by remember { mutableStateOf(false) }
     var fraction by remember { mutableFloatStateOf(if (selected()) 1f else 0f) }
+    var externalChange by remember { mutableStateOf(false) }
     val dampedDragAnimation = remember(animationScope) {
         DampedDragAnimation(
             animationScope = animationScope,
@@ -78,40 +84,45 @@ fun LiquidToggle(
             visibilityThreshold = 0.001f,
             initialScale = 1f,
             pressedScale = 1.5f,
-            onDragStarted = {},
-            onDragCancelled = { fraction = if (selected()) 1f else 0f; didDrag = false },
+            onDragStarted = { externalChange = false },
+            onDragCancelled = { externalChange = false; fraction = if (liveSelected()) 1f else 0f; didDrag = false },
             onDragStopped = {
+                externalChange = false
                 if (didDrag) {
                     fraction = if (targetValue >= 0.5f) 1f else 0f
-                    onSelect(fraction == 1f)
+                    liveOnSelect(fraction == 1f)
                     didDrag = false
                 } else {
-                    fraction = if (selected()) 0f else 1f
-                    onSelect(fraction == 1f)
+                    fraction = if (liveSelected()) 0f else 1f
+                    liveOnSelect(fraction == 1f)
                 }
             },
             onDrag = { _, dragAmount ->
+                externalChange = false
                 if (!didDrag) {
                     didDrag = dragAmount.x != 0f
                 }
-                val delta = dragAmount.x / dragWidth
+                val delta = dragAmount.x / liveDragWidth.coerceAtLeast(1f)
                 fraction =
-                    if (isLtr) (fraction + delta).fastCoerceIn(0f, 1f)
+                    if (liveIsLtr) (fraction + delta).fastCoerceIn(0f, 1f)
                     else (fraction - delta).fastCoerceIn(0f, 1f)
             }
         )
     }
     LaunchedEffect(dampedDragAnimation) {
         snapshotFlow { fraction }
-            .collectLatest { fraction ->
-                dampedDragAnimation.updateValue(fraction)
+            .collectLatest { value ->
+                if (!externalChange) {
+                    dampedDragAnimation.updateValue(value)
+                }
             }
     }
-    LaunchedEffect(selected) {
-        snapshotFlow { selected() }
+    LaunchedEffect(dampedDragAnimation) {
+        snapshotFlow { liveSelected() }
             .collectLatest { isSelected ->
                 val target = if (isSelected) 1f else 0f
                 if (target != fraction) {
+                    externalChange = true
                     fraction = target
                     dampedDragAnimation.animateToValue(target)
                 }
@@ -121,7 +132,14 @@ fun LiquidToggle(
     val trackBackdrop = rememberLayerBackdrop()
 
     Box(
-        modifier.then(playgroundHaptics()).then(dampedDragAnimation.modifier),
+        modifier
+            .semantics {
+                role = Role.Switch
+                toggleableState = if (selected()) ToggleableState.On else ToggleableState.Off
+                onClick { onSelect(!selected()); true }
+            }
+            .then(playgroundHaptics())
+            .then(dampedDragAnimation.modifier),
         contentAlignment = Alignment.CenterStart
     ) {
         Box(
@@ -143,11 +161,6 @@ fun LiquidToggle(
                     translationX =
                         if (isLtr) lerp(padding, padding + dragWidth, fraction)
                         else lerp(-padding, -(padding + dragWidth), fraction)
-                }
-                .semantics {
-                    role = Role.Switch
-                    toggleableState = if (selected()) ToggleableState.On else ToggleableState.Off
-                    onClick { onSelect(!selected()); true }
                 }
                 .drawBackdrop(
                     backdrop = rememberCombinedBackdrop(

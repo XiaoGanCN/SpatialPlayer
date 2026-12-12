@@ -1,17 +1,51 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Deep obsidian base -->
     <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
-        <aapt:attr xmlns:aapt="http://schemas.android.com/aapt" name="android:fillColor">
+        <aapt:attr name="android:fillColor">
             <gradient
                 android:type="linear"
-                android:startX="0" android:startY="0"
-                android:endX="43" android:endY="108"
-                android:startColor="#FF16191F"
-                android:endColor="#FF07080A" />
+                android:startX="12"
+                android:startY="6"
+                android:endX="96"
+                android:endY="102"
+                android:startColor="#FF111928"
+                android:centerColor="#FF0A0F1A"
+                android:endColor="#FF05070B" />
+        </aapt:attr>
+    </path>
+
+    <!-- Upper-left liquid azure bloom -->
+    <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="36"
+                android:centerY="32"
+                android:gradientRadius="56"
+                android:startColor="#480A84FF"
+                android:centerColor="#1E38BDF8"
+                android:endColor="#0005070B" />
+        </aapt:attr>
+    </path>
+
+    <!-- Lower-right indigo dispersion depth -->
+    <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="76"
+                android:centerY="78"
+                android:gradientRadius="48"
+                android:startColor="#305E5CE6"
+                android:centerColor="#140A84FF"
+                android:endColor="#0005070B" />
         </aapt:attr>
     </path>
 </vector>

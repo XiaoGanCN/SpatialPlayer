@@ -87,6 +87,7 @@ object DecoderPolicy {
         spatialEnabled: Boolean = false,
         upmixMode: UpmixMode = UpmixMode.SURROUND,
         upmixMatrix: UpmixMatrix = UpmixMatrix.DEFAULT,
+        audioPreGainDb: Float = 0f,
     ): DefaultRenderersFactory =
         when (profile) {
             DecoderProfile.FFMPEG_ONLY ->
@@ -99,7 +100,7 @@ object DecoderPolicy {
                         setEnableAudioTrackPlaybackParams(true)
                     }
 
-            else -> SpatialRenderersFactory(context, profile, spatialEnabled, upmixMode, upmixMatrix)
+            else -> SpatialRenderersFactory(context, profile, spatialEnabled, upmixMode, upmixMatrix, audioPreGainDb)
         }
 
     /**

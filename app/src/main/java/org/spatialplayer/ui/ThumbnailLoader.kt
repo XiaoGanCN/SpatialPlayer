@@ -5,12 +5,14 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
 import android.util.Size
 import android.widget.ImageView
 import org.spatialplayer.R
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -22,18 +24,28 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class ThumbnailLoader(context: Context) {
 
+    private class PendingTarget(val view: WeakReference<ImageView>, val token: Int)
+    private class InFlightTask(val future: Future<*>, val signal: CancellationSignal)
+
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile private var paused = false
+    @Volatile private var closed = false
     private val generation = AtomicInteger(0)
     fun pause() {
         paused = true
         generation.incrementAndGet()
-        inFlight.values.forEach { it.cancel(true) }
+        inFlight.values.forEach {
+            it.signal.cancel()
+            it.future.cancel(true)
+        }
         inFlight.clear()
+        waiters.clear()
     }
-    fun resume() { paused = false }
+    fun resume() {
+        if (!closed) paused = false
+    }
 
     /**
      * Decodes run on a small fixed pool. More threads would contend for the single hardware video
@@ -44,7 +56,10 @@ class ThumbnailLoader(context: Context) {
     }
 
     /** In-flight decodes, so a fast scroll does not queue the same work repeatedly. */
-    private val inFlight = ConcurrentHashMap<String, Future<*>>()
+    private val inFlight = ConcurrentHashMap<String, InFlightTask>()
+
+    /** Main-thread targets awaiting each in-flight key, so rebinds never get stuck on placeholders. */
+    private val waiters = HashMap<String, MutableList<PendingTarget>>()
 
     /** Bound decoded preview memory by bytes. */
     private val cache = object : LruCache<String, Bitmap>(CACHE_BYTES) {
@@ -71,7 +86,7 @@ class ThumbnailLoader(context: Context) {
         target: ImageView,
         fallbackRes: Int,
     ) {
-        if (paused) return
+        if (paused || closed || executor.isShutdown) return
         val epoch = generation.get()
         val key = uri.toString()
         val token = pendingTag.incrementAndGet()
@@ -86,42 +101,66 @@ class ThumbnailLoader(context: Context) {
         target.setImageResource(fallbackRes)
 
         // Only pictures and recordings have anything worth showing.
-        val decode: ((Uri) -> Bitmap?)? = when {
+        val decode: ((Uri, CancellationSignal) -> Bitmap?)? = when {
             isAudio -> ::decodeAlbumArt
             mimeType?.startsWith("video/") == true -> ::decodeFrame
             else -> null
         }
         if (decode == null) return
+
+        val pendingList = waiters.getOrPut(key) { ArrayList(2) }
+        pendingList.add(PendingTarget(WeakReference(target), token))
         if (inFlight.containsKey(key)) return
 
-        val task = executor.submit {
-            if (paused || generation.get() != epoch) return@submit
-            val bitmap = runCatching { decode(uri)?.let {
-                if (it.config == Bitmap.Config.HARDWARE) it.copy(Bitmap.Config.ARGB_8888, false) else it
-            } }.getOrNull()
-            mainHandler.post {
-                if (paused || generation.get() != epoch) return@post
-                inFlight.remove(key)
-                if (bitmap == null) return@post
-                cache.put(key, bitmap)
-                // Only apply if this view still wants this exact request.
-                if (target.tag == token) target.setImageBitmap(bitmap)
+        val signal = CancellationSignal()
+        val task = runCatching {
+            executor.submit {
+                if (paused || closed || generation.get() != epoch) return@submit
+                val bitmap = runCatching {
+                    decode(uri, signal)?.let { decoded ->
+                        if (decoded.config == Bitmap.Config.HARDWARE) {
+                            val soft = decoded.copy(Bitmap.Config.ARGB_8888, false)
+                            decoded.recycle()
+                            soft
+                        } else {
+                            decoded
+                        }
+                    }
+                }.getOrNull()
+                mainHandler.post {
+                    if (paused || closed || generation.get() != epoch) return@post
+                    inFlight.remove(key)
+                    val targets = waiters.remove(key)
+                    if (bitmap == null) return@post
+                    cache.put(key, bitmap)
+                    targets?.forEach { entry ->
+                        val view = entry.view.get()
+                        if (view != null && view.tag == entry.token) {
+                            view.setImageBitmap(bitmap)
+                        }
+                    }
+                }
             }
+        }.getOrNull()
+        if (task != null) {
+            inFlight[key] = InFlightTask(task, signal)
+        } else {
+            waiters.remove(key)
         }
-        inFlight[key] = task
     }
 
     /** Provider-cached previews avoid competing with foreground video decode. */
-    private fun decodeFrame(uri: Uri): Bitmap? = runCatching {
+    private fun decodeFrame(uri: Uri, signal: CancellationSignal): Bitmap? = runCatching {
         // Let the provider use its cached thumbnail. App-owned retrievers can reserve the same
         // hardware HEVC decoder the foreground HDR player needs, even after a Future is cancelled.
-        appContext.contentResolver.loadThumbnail(uri, Size(THUMB_WIDTH, THUMB_HEIGHT), null)
+        appContext.contentResolver.loadThumbnail(uri, Size(THUMB_WIDTH, THUMB_HEIGHT), signal)
     }.getOrNull()
 
-    private fun decodeAlbumArt(uri: Uri): Bitmap? {
+    private fun decodeAlbumArt(uri: Uri, signal: CancellationSignal): Bitmap? {
         runCatching {
-            appContext.contentResolver.loadThumbnail(uri, Size(ART_SIZE, ART_SIZE), null)
+            appContext.contentResolver.loadThumbnail(uri, Size(ART_SIZE, ART_SIZE), signal)
         }.getOrNull()?.let { return it }
+        if (signal.isCanceled) return null
 
         val retriever = MediaMetadataRetriever()
         return try {
@@ -142,8 +181,8 @@ class ThumbnailLoader(context: Context) {
 
     /** Drops queued work. Call when the screen goes away. */
     fun shutdown() {
-        inFlight.values.forEach { it.cancel(true) }
-        inFlight.clear()
+        closed = true
+        pause()
         executor.shutdownNow()
         cache.evictAll()
     }

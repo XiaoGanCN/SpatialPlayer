@@ -30,7 +30,7 @@ internal class PlayerPanels(
     private fun getString(id: Int, vararg args: Any): String = context.getString(id, *args)
 
     fun populateSpeedPanel(current: Float) {
-        val choices = (SPEED_OPTIONS.toList() + current).distinct().sorted().map { speed ->
+        val choices = (SPEED_OPTIONS.toList() + current).distinct().sorted().mapIndexed { index, speed ->
             InspectorSheet.Choice(
                 panel = InspectorSheet.Panel.SPEED,
                 value = speed.toString(),
@@ -38,7 +38,7 @@ internal class PlayerPanels(
                 subtitle = speedHint(speed),
                 selected = kotlin.math.abs(speed - current) < 0.01f,
                 enabled = true,
-                section = if (speed == SPEED_OPTIONS.first()) "Playback speed" else null,
+                section = if (index == 0) "Playback speed" else null,
             )
         }
         inspectorSheet.setChoices(InspectorSheet.Panel.SPEED, choices)
@@ -46,8 +46,6 @@ internal class PlayerPanels(
 
     fun populateDecoderPanel(engine: PlayerEngine) {
         val sheet = inspectorSheet
-        val videoMime = engine.player?.videoFormat?.sampleMimeType
-        val audioMime = engine.player?.audioFormat?.sampleMimeType
 
         val choices = DecoderProfile.entries.map { profile ->
             InspectorSheet.Choice(
@@ -70,12 +68,25 @@ internal class PlayerPanels(
 
         choices += InspectorSheet.Choice(
             panel = InspectorSheet.Panel.AUDIO,
-            value = "spatial_on",
-            title = getString(R.string.spatial_audio),
-            subtitle = if (spatial.headTrackerAvailable && spatial.enabled) "Head tracking available" else "Connect a compatible spatial headset",
-            selected = engine.spatialAudioEnabled,
+            value = "spatial_auto",
+            title = "Auto (head-tracking devices)",
+            subtitle = DeviceCapabilities.spatialRouteSummary(context),
+            selected = engine.spatialMode == SettingsStore.SPATIAL_MODE_AUTO,
             enabled = true,
             section = "Spatial",
+        )
+
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.AUDIO,
+            value = "spatial_on",
+            title = getString(R.string.spatial_audio),
+            subtitle = if (spatial.headTrackerAvailable && spatial.enabled) {
+                "Manual override · head tracking available"
+            } else {
+                "Manual override · request spatial audio on any output"
+            },
+            selected = engine.spatialMode == SettingsStore.SPATIAL_MODE_ON,
+            enabled = true,
         )
 
         choices += InspectorSheet.Choice(
@@ -84,8 +95,8 @@ internal class PlayerPanels(
             title = "Ask the system not to spatialise",
             // Deliberately worded as a request: the platform has the final say, and on the
             // reference device it keeps spatialising even when asked not to.
-            subtitle = "The platform and connected headset make the final decision",
-            selected = !engine.spatialAudioEnabled,
+            subtitle = "Manual override · off for all outputs",
+            selected = engine.spatialMode == SettingsStore.SPATIAL_MODE_OFF,
             enabled = true,
         )
 
@@ -137,6 +148,18 @@ internal class PlayerPanels(
                 enabled = true,
             )
         }
+
+        // Audio pre-gain slider (dB) with live DSP adjustment.
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.AUDIO,
+            value = engine.audioPreGainDb.toString(),
+            title = "Audio pre-gain (dB)",
+            subtitle = "Boost quiet tracks with soft peak limiting",
+            range = SettingsStore.MIN_AUDIO_PRE_GAIN_DB..SettingsStore.MAX_AUDIO_PRE_GAIN_DB,
+            stepSize = 1f,
+            defaultValue = SettingsStore.DEFAULT_AUDIO_PRE_GAIN_DB,
+            section = "Gain",
+        )
 
         // One row per audio stream. A file with several dubs has to be switchable mid-playback.
         val audio = mediaTracks.audio
@@ -302,8 +325,14 @@ internal class PlayerPanels(
         sheet.setChoices(InspectorSheet.Panel.SCALING,choices)
     }
 
-    fun populatePlaybackPanel(ambientEnabled:Boolean,doubleTapJumpMs:Long) {
-        val choices=listOf(InspectorSheet.Choice(
+    fun populatePlaybackPanel(
+        ambientEnabled: Boolean,
+        doubleTapJumpMs: Long,
+        manualBrightness: Float = -1f,
+        hdrWindowBoost: Boolean = true,
+    ) {
+        val choices = ArrayList<InspectorSheet.Choice>(6)
+        choices += InspectorSheet.Choice(
             panel = InspectorSheet.Panel.PLAYBACK,
             value = if (ambientEnabled) "ambient_off" else "ambient_on",
             title = getString(R.string.ambient_glow),
@@ -311,7 +340,8 @@ internal class PlayerPanels(
             selected = ambientEnabled,
             enabled = true,
             section = "Ambient",
-        ), InspectorSheet.Choice(
+        )
+        choices += InspectorSheet.Choice(
             panel = InspectorSheet.Panel.PLAYBACK,
             // Seconds, like the range: the setting itself is milliseconds, and feeding ms to a bar
             // whose range is seconds pinned it at the top and printed "10000" as its reading.
@@ -323,7 +353,47 @@ internal class PlayerPanels(
             stepSize = 0.5f,
             defaultValue = SettingsStore.DEFAULT_JUMP_MS / 1000f,
             section = "Gestures",
-        ))
+        )
+        val canWriteBrightness = android.provider.Settings.System.canWrite(context)
+        if (!canWriteBrightness) {
+            choices += InspectorSheet.Choice(
+                panel = InspectorSheet.Panel.PLAYBACK,
+                value = "grant_write_settings",
+                title = "Unify with system brightness",
+                subtitle = "Allow brightness gesture to control system brightness (avoids capping HDR)",
+                selected = false,
+                enabled = true,
+                section = "Display & HDR",
+            )
+        }
+        if (manualBrightness >= 0f) {
+            choices += InspectorSheet.Choice(
+                panel = InspectorSheet.Panel.PLAYBACK,
+                value = "reset_brightness",
+                title = "Reset brightness to system",
+                subtitle = String.format(Locale.US, "Currently manual %.0f%% (can cap HDR peak brightness)", manualBrightness * 100f),
+                selected = false,
+                enabled = true,
+                section = if (canWriteBrightness) "Display & HDR" else null,
+            )
+        }
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.PLAYBACK,
+            value = "hdr_boost_toggle",
+            title = "HDR window color mode",
+            subtitle = if (hdrWindowBoost) "On · requests extended HDR display headroom" else "Off · default SDR window mode",
+            selected = hdrWindowBoost,
+            enabled = true,
+            section = if (canWriteBrightness && manualBrightness < 0f) "Display & HDR" else null,
+        )
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.PLAYBACK,
+            value = "check_hdr",
+            title = "Check HDR mapping",
+            subtitle = "Inspect live HDR/SDR headroom, transfer & mastering metadata",
+            selected = false,
+            enabled = true,
+        )
 
         inspectorSheet.setChoices(InspectorSheet.Panel.PLAYBACK, choices)
     }

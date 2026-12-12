@@ -110,11 +110,6 @@ class PlaybackService : MediaSessionService() {
         val intent = Intent(this, PlayerActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            val engine = PlaybackEngine.peek()
-            val uri = engine?.currentMediaUri
-            if (uri != null) {
-                setDataAndType(uri, engine.currentMediaMime)
-            }
         }
         return PendingIntent.getActivity(
             this,

@@ -24,7 +24,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -220,20 +223,24 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         // player window only, so the library list still follows the normal screen timeout.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        displayName = intent.getStringExtra(EXTRA_DISPLAY_NAME)
-            ?: intent.data?.lastPathSegment?.substringAfterLast('/')
-            ?: "Untitled"
-        mimeType = intent.getStringExtra(EXTRA_MIME_TYPE)
-        artist = intent.getStringExtra(EXTRA_ARTIST)
-        album = intent.getStringExtra(EXTRA_ALBUM)
-        sizeBytes = intent.getLongExtra(EXTRA_SIZE_BYTES, 0L)
-        mediaUri = intent.data
-
         // The engine outlives this screen when music is playing, so it comes from a holder rather
         // than being constructed here. See PlaybackEngine.
         engine = PlaybackEngine.acquire(this, this)
         if (engine.player == null) engine.build()
         if (BuildConfig.DEBUG && intent.getBooleanExtra("smoke_muted", false)) engine.player?.volume = 0f
+
+        displayName = intent.getStringExtra(EXTRA_DISPLAY_NAME)
+            ?: intent.data?.lastPathSegment?.substringAfterLast('/')
+            ?: engine.currentMediaTitle
+            ?: "Untitled"
+        mimeType = intent.getStringExtra(EXTRA_MIME_TYPE) ?: engine.currentMediaMime
+        artist = intent.getStringExtra(EXTRA_ARTIST)
+        album = intent.getStringExtra(EXTRA_ALBUM)
+        sizeBytes = intent.getLongExtra(EXTRA_SIZE_BYTES, 0L)
+        mediaUri = intent.data ?: engine.currentMediaUri
+
+        // Pre-warm MediaCodecList off the main thread before the first frame arrives.
+        lifecycleScope.launch(Dispatchers.Default) { hardwareDecoderNames }
 
         binding.playerView.player = engine.player
         configurePlayerView()
@@ -279,42 +286,79 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         startRefreshLoop()
 
         mediaUri?.let { uri ->
-            // Reopened from the media notification: the engine is already on this item, so attaching
-            // to it is the whole job. Rebuilding the media item would restart the track from zero and
-            // drop the notification's position.
-            val alreadyLoaded = engine.currentMediaUri == uri
-            if (!alreadyLoaded) {
-                engine.setMedia(
-                    uri = uri,
-                    mimeType = mimeType
-                        ?: PlayerEngine.mimeForExtension(displayName.substringAfterLast('.', "")),
-                    title = displayName,
-                    artist = artist,
-                    album = album,
-                )
-                engine.prepare()
-            }
-
-            // Pick up where this item was left off, if it was played earlier in this session.
-            val remembered = PlaybackMemory.positionFor(uri)
-            if (!alreadyLoaded && remembered > RESUME_MIN_MS) {
-                engine.player?.seekTo(remembered)
-                showFeedback(getString(R.string.resuming_at, TextSpans.timecode(remembered)))
-            }
-
-            engine.play()
-            if (!alreadyLoaded) discoverSidecarSubtitles(uri)
+            openMediaUri(uri)
         }
+    }
+
+    private fun openMediaUri(uri: Uri) {
+        // Reopened from the media notification: the engine is already on this item, so attaching
+        // to it is the whole job. Rebuilding the media item would restart the track from zero and
+        // drop the notification's position.
+        val alreadyLoaded = engine.currentMediaUri == uri
+        if (!alreadyLoaded) {
+            itemHasVideo = null
+            audioDownmixNote = null
+            lastDownmixNote = null
+            engine.setMedia(
+                uri = uri,
+                mimeType = mimeType
+                    ?: PlayerEngine.mimeForExtension(displayName.substringAfterLast('.', "")),
+                title = displayName,
+                artist = artist,
+                album = album,
+            )
+            engine.prepare()
+        }
+
+        // Pick up where this item was left off, if it was played earlier in this session.
+        val remembered = PlaybackMemory.positionFor(uri)
+        if (!alreadyLoaded && remembered > RESUME_MIN_MS) {
+            engine.player?.seekTo(remembered)
+            showFeedback(getString(R.string.resuming_at, TextSpans.timecode(remembered)))
+        }
+
+        if (!alreadyLoaded) {
+            engine.play()
+            discoverSidecarSubtitles(uri)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val newUri = intent.data ?: return
+        if (newUri == mediaUri) return
+        rememberPlaybackPosition()
+        displayName = intent.getStringExtra(EXTRA_DISPLAY_NAME)
+            ?: newUri.lastPathSegment?.substringAfterLast('/')
+            ?: "Untitled"
+        mimeType = intent.getStringExtra(EXTRA_MIME_TYPE)
+        artist = intent.getStringExtra(EXTRA_ARTIST)
+        album = intent.getStringExtra(EXTRA_ALBUM)
+        sizeBytes = intent.getLongExtra(EXTRA_SIZE_BYTES, 0L)
+        mediaUri = newUri
+        updateTitle()
+        openMediaUri(newUri)
     }
 
     // ------------------------------------------------------------------ configuration
 
     private fun configurePlayerView() {
         binding.playerView.useController = false
-        binding.playerView.setShowBuffering(androidx.media3.ui.PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+        // Replaced Android's native Material spinner with AppleBufferingView.
+        binding.playerView.setShowBuffering(androidx.media3.ui.PlayerView.SHOW_BUFFERING_NEVER)
         binding.playerView.setShutterBackgroundColor(android.graphics.Color.BLACK)
         binding.playerView.setKeepContentOnPlayerReset(true)
         binding.playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+        binding.playerView.clipChildren = false
+        binding.playerView.clipToPadding = false
+        (binding.playerView.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame) as? ViewGroup)?.apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        binding.playerChips.setOnClickListener {
+            showInspector(InspectorSheet.Panel.INSPECTION)
+        }
 
         // Subtitles: readable defaults, no baked-in styling fighting the design.
         // The glass capsule refracts the video behind it. The backdrop has to be the surface that
@@ -908,27 +952,95 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     }
 
     override fun onZoom(scale: Float) {
+        if (!scale.isFinite() || scale <= 0f) return
         val newZoom = (userZoom * scale).coerceIn(1f, 4f)
-        if (kotlin.math.abs(newZoom - userZoom) < 0.01f) return
+        if (newZoom == userZoom) return
         userZoom = newZoom
-        // Pinch only means anything when the picture is allowed to overflow.
-        if (scaleMode != VideoRectCalculator.SCALE_ZOOM && scaleMode != VideoRectCalculator.SCALE_FILL) {
-            scaleMode = VideoRectCalculator.SCALE_ZOOM
-            binding.playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-        }
         updateVideoRect()
         showFeedback(String.format(Locale.US, "%.2f×", userZoom))
     }
 
+    private var brightnessAccumulator = Float.MIN_VALUE
+    private var hdrWindowBoostEnabled = true
+
     override fun onBrightnessDelta(delta: Float) {
+        if (android.provider.Settings.System.canWrite(this)) {
+            // Keep window brightness un-overridden so Android's HDR HighBrightnessModeController
+            // is never blocked by a per-window brightness lock.
+            val attrs = window.attributes
+            if (attrs.screenBrightness >= 0f) {
+                attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = attrs
+            }
+            if (delta == 0f || brightnessAccumulator == Float.MIN_VALUE) {
+                val sys = android.provider.Settings.System.getInt(
+                    contentResolver,
+                    android.provider.Settings.System.SCREEN_BRIGHTNESS,
+                    128,
+                )
+                brightnessAccumulator = (sys / 255f).coerceIn(0.01f, 1f)
+            }
+            val previousPercent = (brightnessAccumulator * 100f).toInt()
+            val applied = (brightnessAccumulator + delta).coerceIn(0.01f, 1f)
+            brightnessAccumulator = applied
+            if (delta != 0f) {
+                val mode = android.provider.Settings.System.getInt(
+                    contentResolver,
+                    android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+                )
+                if (mode != android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL) {
+                    runCatching {
+                        android.provider.Settings.System.putInt(
+                            contentResolver,
+                            android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE,
+                            android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+                        )
+                    }
+                }
+                val sysValue = kotlin.math.round(applied * 255f).toInt().coerceIn(1, 255)
+                runCatching {
+                    android.provider.Settings.System.putInt(
+                        contentResolver,
+                        android.provider.Settings.System.SCREEN_BRIGHTNESS,
+                        sysValue,
+                    )
+                }
+            }
+            if ((applied * 100f).toInt() != previousPercent) Haptics.tick(binding.gestureLayer)
+            showFeedback(String.format(Locale.US, "Brightness %.0f%%", applied * 100f))
+            return
+        }
+
         val attrs = window.attributes
-        val next = (attrs.screenBrightness.takeIf { it >= 0f } ?: (android.provider.Settings.System.getInt(contentResolver, android.provider.Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)) + delta
-        val applied = next.coerceIn(0.01f, 1f)
-        val previousPercent = ((attrs.screenBrightness.takeIf { it >= 0f } ?: applied) * 100).toInt()
-        if ((applied*100).toInt() != previousPercent) Haptics.tick(binding.gestureLayer)
+        val current = attrs.screenBrightness.takeIf { it >= 0f }
+            ?: (android.provider.Settings.System.getInt(
+                contentResolver,
+                android.provider.Settings.System.SCREEN_BRIGHTNESS,
+                128,
+            ) / 255f)
+        val applied = (current + delta).coerceIn(0.01f, 1f)
+        val previousPercent = (current * 100f).toInt()
+        if ((applied * 100f).toInt() != previousPercent) Haptics.tick(binding.gestureLayer)
         attrs.screenBrightness = applied
         window.attributes = attrs
-        showFeedback(String.format(Locale.US, "Brightness %.0f%%", applied * 100))
+        showFeedback(String.format(Locale.US, "Brightness %.0f%%", applied * 100f))
+    }
+
+    /**
+     * Switches the window between `COLOR_MODE_HDR` (API 34+) and `COLOR_MODE_DEFAULT` so displays
+     * like Xperia 1 V unlock their full HDR brightness headroom while HDR video is playing.
+     */
+    private fun syncWindowHdrMode() {
+        val isHdrStream = PlaybackReport.hdrLabel(engine.player?.videoFormat) != null
+        val targetMode = if (isHdrStream && hdrWindowBoostEnabled) {
+            android.content.pm.ActivityInfo.COLOR_MODE_HDR
+        } else {
+            android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT
+        }
+        if (window.colorMode != targetMode) {
+            window.colorMode = targetMode
+        }
     }
 
     /**
@@ -993,7 +1105,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         val width = size?.width ?: 0
         val height = size?.height ?: 0
 
-        val rect = if (width > 0 && height > 0) {
+        val baseRect = if (width > 0 && height > 0) {
             VideoRectCalculator.compute(
                 containerWidth = container.width,
                 containerHeight = container.height,
@@ -1006,6 +1118,39 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             )
         } else {
             Rect(0, 0, container.width, container.height)
+        }
+        val rect = if (userZoom > 1f && scaleMode != VideoRectCalculator.SCALE_ZOOM) {
+            val cx = container.width * 0.5f
+            val cy = container.height * 0.5f
+            val halfW = baseRect.width() * 0.5f * userZoom
+            val halfH = baseRect.height() * 0.5f * userZoom
+            Rect((cx - halfW).toInt(), (cy - halfH).toInt(), (cx + halfW).toInt(), (cy + halfH).toInt())
+        } else {
+            baseRect
+        }
+
+        // Apply pinch-to-zoom to exo_content_frame (with clipChildren=false on PlayerView) so
+        // SurfaceView's transparent window punch-through scales to fill the full screen with no
+        // black letterbox clipping, while subtitles remain unscaled.
+        val contentFrame = binding.playerView.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)
+        val zoomTarget = contentFrame ?: binding.playerView.videoSurfaceView
+        zoomTarget?.let { target ->
+            if (target.width > 0 && target.height > 0) {
+                target.pivotX = target.width * 0.5f
+                target.pivotY = target.height * 0.5f
+            }
+            if (target.scaleX != userZoom || target.scaleY != userZoom) {
+                target.scaleX = userZoom
+                target.scaleY = userZoom
+            }
+        }
+        if (contentFrame != null) {
+            binding.playerView.videoSurfaceView?.let { surface ->
+                if (surface.scaleX != 1f || surface.scaleY != 1f) {
+                    surface.scaleX = 1f
+                    surface.scaleY = 1f
+                }
+            }
         }
 
         templateRect = rect
@@ -1042,8 +1187,9 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                     width = buttonSize; height = buttonSize
                 }
             }
-            val padding = dp(if (landscape) 8f else 14f)
-            if (glass.paddingTop != padding) glass.setPadding(padding,padding,padding,padding)
+            val padH = dp(if (landscape) 12f else 14f)
+            val padV = dp(if (landscape) 10f else 14f)
+            if (glass.paddingLeft != padH || glass.paddingTop != padV) glass.setPadding(padH, padV, padH, padV)
             val params = binding.controlGlass.layoutParams as FrameLayout.LayoutParams
             val width = minOf(availableWidth, dp(if (landscape) 820f else 640f))
             if (params.width != width || params.bottomMargin != dp(if (landscape) 8f else 16f)) {
@@ -1096,12 +1242,23 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         }
     }
 
+    private var pausedForBackground = false
+    private var lastDisplayedSpeed = Float.NaN
+    private var lastChipSignature: String? = null
+
     override fun onResume() {
         super.onResume()
         // The user is looking at the item again, so a background decision `onStop` left open is moot.
         deferredBackgroundDecision = false
         applySettings()
-        engine.play()
+        if (binding.playerView.player !== engine.player) {
+            binding.playerView.player = engine.player
+        }
+        if (pausedForBackground) {
+            pausedForBackground = false
+            engine.play()
+        }
+        syncWindowHdrMode()
         engine.player?.videoSize?.takeIf { it.width > 0 && it.height > 0 }?.let { videoSize = it }
         attachGlassBackdrop()
         updateVideoRect()
@@ -1126,10 +1283,15 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
      * the common case costs a comparison.
      */
     private fun applySettings() {
-        val spatialWanted = settings.spatialEnabled
-        if (engine.spatialAudioEnabled != spatialWanted) {
-            engine.setSpatialAudioEnabled(spatialWanted)
+        val spatialModeWanted = settings.spatialMode
+        if (engine.spatialMode != spatialModeWanted) {
+            engine.setSpatialMode(spatialModeWanted)
             binding.playerView.player = engine.player
+        } else if (spatialModeWanted == SettingsStore.SPATIAL_MODE_AUTO) {
+            engine.refreshAutoSpatialRoute()
+            if (binding.playerView.player !== engine.player) {
+                binding.playerView.player = engine.player
+            }
         }
 
         val profile = runCatching { DecoderProfile.valueOf(settings.decoderProfile) }
@@ -1147,6 +1309,11 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             engine.upmixMatrix != matrixWanted
         ) {
             engine.switchUpmix(settings.upmixAdvanced, upmixWanted, matrixWanted)
+            binding.playerView.player = engine.player
+        }
+
+        if (kotlin.math.abs(engine.audioPreGainDb - settings.audioPreGainDb) >= 0.05f) {
+            engine.setAudioPreGainDb(settings.audioPreGainDb)
             binding.playerView.player = engine.player
         }
 
@@ -1210,6 +1377,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     override fun onPause() {
         super.onPause()
         if (shouldPauseForBackground()) {
+            if (engine.player?.playWhenReady == true) pausedForBackground = true
             engine.pause()
         }
         rememberPlaybackPosition()
@@ -1243,6 +1411,8 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         rememberPlaybackPosition()
         refreshJob?.cancel()
         gestures.release()
+        inspectorSheet.dismissNow()
+        overflowSheet.hide()
         binding.controlGlass.setAmbientColors(null)
         hideControlsRunnable?.let { ambientHandler.removeCallbacks(it) }
         deferredBackgroundDecision = false
@@ -1251,6 +1421,9 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         if (instance === this) instance = null
         panelProbeReceiver?.let { runCatching { unregisterReceiver(it) } }
         panelProbeReceiver = null
+        // Unbind PlayerView before releasing/retaining the engine so background audio does not
+        // hold a strong reference to this destroyed Activity's view hierarchy via ExoPlayer.
+        binding.playerView.player = null
         // Detach before letting go: background audio keeps the engine alive, and it must not keep a
         // destroyed activity (and its whole view tree) alive with it.
         if (engine.listener === this) engine.listener = null
@@ -1267,6 +1440,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     override fun onStop() {
         super.onStop()
         if (shouldPauseForBackground()) {
+            if (engine.player?.playWhenReady == true) pausedForBackground = true
             engine.pause()
         }
         // The deferred case: when this runs the tracks may still be unknown, in which case nothing
@@ -1284,6 +1458,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
     private fun enterPipIfPossible() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!engine.hasVideo || engine.player?.isPlaying != true) return
         val size = videoSize
         runCatching {
             val builder = PictureInPictureParams.Builder()
@@ -1306,14 +1481,31 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
     // ------------------------------------------------------------------ engine callbacks
 
+    private fun syncBufferingIndicator(sample: PlayerSample? = null) {
+        val exo = engine.player
+        val state = sample?.state ?: exo?.playbackState ?: Player.STATE_IDLE
+        val buffering = state == Player.STATE_BUFFERING && exo?.playWhenReady == true
+        binding.bufferingIndicator.setBuffering(buffering)
+        if (buffering) {
+            val pos = sample?.positionMs ?: exo.currentPosition
+            val buf = sample?.bufferedMs ?: exo.bufferedPosition
+            val aheadMs = (buf - pos).coerceAtLeast(0L)
+            // Buffer-for-playback-after-rebuffer is 2000ms (see PlayerEngine.buildLoadControl).
+            val fraction = if (aheadMs > 0L) (aheadMs / 2000f).coerceIn(0.05f, 0.98f) else null
+            binding.bufferingIndicator.setBufferProgress(fraction)
+        }
+    }
+
     override fun onEnginePlaybackState(state: Int) {
         if (state == Player.STATE_READY) {
             updateDuration()
         }
+        syncBufferingIndicator()
     }
 
     override fun onEngineIsPlaying(playing: Boolean) {
         syncPlayPauseIcon()
+        syncBufferingIndicator()
     }
 
     override fun onEngineTracksChanged(tracks: Tracks) {
@@ -1323,6 +1515,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             if (deferredBackgroundDecision) resolveDeferredBackgroundDecision(hasVideo)
         }
         mediaTracks = MediaTracks.from(tracks)
+        syncWindowHdrMode()
         // A track change can flip which selection is active, so refresh any open control panel.
         when (inspectorSheet.shownPanel) {
             InspectorSheet.Panel.AUDIO -> populateAudioPanel()
@@ -1355,6 +1548,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         if (!hasVideo || settings.backgroundVideo) return
         if (isInPictureInPictureMode) return
         Log.i(TAG, "background: deferred decision resolved to video; pausing")
+        if (engine.player?.playWhenReady == true) pausedForBackground = true
         engine.pause()
     }
 
@@ -1383,6 +1577,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
     override fun onEngineFirstFrame() {
         engine.player?.videoSize?.takeIf { it.width > 0 && it.height > 0 }?.let { videoSize = it }
+        syncWindowHdrMode()
         updateVideoRect()
         attachGlassBackdrop()
         // Only meaningful once the surface actually has a frame in it.
@@ -1395,6 +1590,14 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
      * Surfaced rather than swallowed: a 7.1 track quietly arriving as 5.1 looks like a bug in the
      * app, and the reason - the output sink refused eight channels - is worth one line of text.
      */
+    override fun onEnginePlayerChanged(player: ExoPlayer) {
+        if (!::binding.isInitialized || isDestroyed) return
+        if (binding.playerView.player !== player) {
+            binding.playerView.player = player
+        }
+        attachGlassBackdrop()
+    }
+
     override fun onEngineAudioDownmixed(from: Int, to: Int) {
         audioDownmixNote = "${PlaybackReport.channelLayout(from)} → ${PlaybackReport.channelLayout(to)}"
         // Logged as well as shown: the harness asserts on this line, because the chip is only
@@ -1414,12 +1617,14 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     private fun startRefreshLoop() {
         refreshJob?.cancel()
         refreshJob = lifecycleScope.launch {
-            while (isActive) {
-                updateProgress()
-                if (inspectorSheet.isOpen) {
-                    refreshOpenReadoutPanel()
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (isActive) {
+                    updateProgress()
+                    if (inspectorSheet.isOpen) {
+                        refreshOpenReadoutPanel()
+                    }
+                    delay(250L)
                 }
-                delay(250L)
             }
         }
     }
@@ -1427,6 +1632,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     private fun updateProgress() {
         val sample = engine.sample()
         lastSample = sample
+        syncBufferingIndicator(sample)
         binding.controlGlass.setBackdropFrameRate(sample.videoFrameRate*sample.playbackSpeed,sample.renderedFrames.toLong())
         binding.seekBar.isEnabled = sample.durationMs > 0 && engine.player?.isCurrentMediaItemSeekable == true
         if (!isScrubbing && sample.durationMs > 0) {
@@ -1437,8 +1643,11 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             binding.timeRemaining.text =
                 "-" + TextSpans.timecode((sample.durationMs - sample.positionMs).coerceAtLeast(0L))
         }
-        binding.buttonSpeed.text = String.format(Locale.US, "%.2g×", sample.playbackSpeed)
-        updateStreamChips()
+        if (sample.playbackSpeed != lastDisplayedSpeed) {
+            lastDisplayedSpeed = sample.playbackSpeed
+            binding.buttonSpeed.text = String.format(Locale.US, "%.2g×", sample.playbackSpeed)
+        }
+        updateStreamChips(sample)
     }
 
     private fun updateDuration() {
@@ -1456,13 +1665,25 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
      * turning the player chrome into a wall of text, and the accent on the HDR chip makes a
      * correctly tone-mapped stream obvious at a glance.
      */
-    private fun updateStreamChips() {
+    private fun updateStreamChips(sample: PlayerSample = engine.sample()) {
         val player = engine.player
         val videoFormat = player?.videoFormat
         val audioFormat = player?.audioFormat
         val hdr = PlaybackReport.hdrLabel(videoFormat)
+        val decoder = sample.videoCodecName
+        val upmix = engine.isStereoUpmixActive
+        val decoded = audioFormat?.channelCount ?: 0
+        val delivered = engine.maxAudioChannelCount
+        val note = audioDownmixNote ?: if (decoded > delivered && delivered > 0) {
+            "${PlaybackReport.channelLayout(decoded)} → ${PlaybackReport.channelLayout(delivered)}"
+        } else {
+            null
+        }
+        val signature = "$hdr|${videoFormat?.width}x${videoFormat?.height}|$decoded|$decoder|$upmix|$note"
+        if (signature == lastChipSignature) return
+        lastChipSignature = signature
 
-        val chips = ArrayList<ChipStrip.Chip>()
+        val chips = ArrayList<ChipStrip.Chip>(6)
 
         if (hdr != null) {
             chips += ChipStrip.Chip(hdr, ChipStrip.Tone.ACTIVE)
@@ -1486,30 +1707,14 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         }
 
         // The decoder route is the single most useful diagnostic when something will not play.
-        val decoder = engine.sample().videoCodecName
         if (decoder != "—") chips += ChipStrip.Chip(
             if (decoder in hardwareDecoderNames) "Hardware" else "Software",
             if (decoder in hardwareDecoderNames) ChipStrip.Tone.NEUTRAL else ChipStrip.Tone.WARN,
         )
-        if (engine.isStereoUpmixActive) chips += ChipStrip.Chip("Stereo → 5.1", ChipStrip.Tone.ACTIVE)
+        if (upmix) chips += ChipStrip.Chip("Stereo → 5.1", ChipStrip.Tone.ACTIVE)
 
-        // What the decoder produced and what the output will actually receive are different things.
-        // The track selector caps the channel count to what the sink accepts and Media3 downmixes to
-        // fit, but the chip above reports the *decoder*, so a 7.1 film on a stereo output cheerfully
-        // claims "7.1". This is the reachable case, and the one a user would otherwise never learn
-        // about - the failure callback below only fires when the cap itself turns out to be wrong.
-        val decoded = audioFormat?.channelCount ?: 0
-        val delivered = engine.maxAudioChannelCount
-        val note = audioDownmixNote ?: if (decoded > delivered && delivered > 0) {
-            "${PlaybackReport.channelLayout(decoded)} → ${PlaybackReport.channelLayout(delivered)}"
-        } else {
-            null
-        }
         note?.let {
             chips += ChipStrip.Chip(it, ChipStrip.Tone.ACTIVE)
-            // Logged on change only. The chip strip is rebuilt on a timer, so logging whenever a note
-            // exists produced this line several times a second and buried everything else in the
-            // buffer - which is how it was found.
             if (it != lastDownmixNote) {
                 Log.i(TAG, "audio downmix: decoder $decoded channels, output takes $delivered")
                 lastDownmixNote = it
@@ -1590,6 +1795,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         )) {
             findViewById<View>(id)?.tag = button
         }
+        findViewById<View>(R.id.bufferingIndicator)?.tag = R.id.glass_role_panel
         findViewById<View>(R.id.seekFeedback)?.tag = R.id.glass_role_panel
         findViewById<View>(R.id.errorCard)?.tag = R.id.glass_role_panel
     }
@@ -1759,7 +1965,12 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             InspectorSheet.Panel.SUBTITLES -> populateSubtitlePanel()
             InspectorSheet.Panel.AUDIO -> populateAudioPanel()
             InspectorSheet.Panel.SCALING -> populateScalingPanel()
-            InspectorSheet.Panel.PLAYBACK -> panels.populatePlaybackPanel(ambientEnabled,doubleTapJumpMs)
+            InspectorSheet.Panel.PLAYBACK -> panels.populatePlaybackPanel(
+                ambientEnabled,
+                doubleTapJumpMs,
+                window.attributes.screenBrightness,
+                hdrWindowBoostEnabled,
+            )
             InspectorSheet.Panel.SPEED -> populateSpeedPanel()
             InspectorSheet.Panel.CHAPTERS -> populateChaptersPanel()
             // Inspection and Metadata render from `onReadoutRequested`, so there is nothing to push.
@@ -1777,16 +1988,32 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             "${it.productName} (${DeviceCapabilities.deviceTypeLabel(it.type)})"
         }
         return when (panel) {
-            InspectorSheet.Panel.INSPECTION -> PlaybackReport.inspection(
-                sample = engine.sample(),
-                tracks = mediaTracks.all,
-                decoderProfile = engine.decoderProfile,
-                spatial = spatial,
-                hdr = hdr,
-                ffmpegVersion = FfmpegCodecs.version(),
-                outputDevice = outDevice,
-                videoSize = videoSize,
-            )
+            InspectorSheet.Panel.INSPECTION -> {
+                val sample = engine.sample()
+                val decoder = sample.videoCodecName
+                val isHwVideo = decoder == "—" || decoder in hardwareDecoderNames
+                val colorModeLabel = when (window.colorMode) {
+                    android.content.pm.ActivityInfo.COLOR_MODE_HDR -> "HDR (extended range)"
+                    android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT -> "wide color gamut"
+                    else -> "default (SDR)"
+                }
+                PlaybackReport.inspection(
+                    sample = sample,
+                    tracks = mediaTracks.all,
+                    decoderProfile = engine.decoderProfile,
+                    spatial = spatial,
+                    hdr = hdr,
+                    ffmpegVersion = FfmpegCodecs.version(),
+                    outputDevice = outDevice,
+                    videoSize = videoSize,
+                    videoFormat = engine.player?.videoFormat,
+                    isHardwareVideo = isHwVideo,
+                    audioPreGainDb = engine.audioPreGainDb,
+                    windowBrightness = window.attributes.screenBrightness,
+                    windowColorModeLabel = colorModeLabel,
+                    brightnessUnified = android.provider.Settings.System.canWrite(this),
+                )
+            }
 
             InspectorSheet.Panel.METADATA -> PlaybackReport.metadata(
                 displayName = displayName,
@@ -1822,7 +2049,19 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     }
 
     private fun handleAudioChoice(choice: InspectorSheet.Choice) {
+        if (choice.range != null) {
+            val db = choice.value.toFloatOrNull() ?: return
+            engine.setAudioPreGainDb(db)
+            binding.playerView.player = engine.player
+            return
+        }
         when {
+            choice.value == "spatial_auto" -> {
+                engine.setSpatialMode(SettingsStore.SPATIAL_MODE_AUTO)
+                binding.playerView.player = engine.player
+                populateAudioPanel()
+            }
+
             choice.value == "spatial_on" -> {
                 engine.setSpatialAudioEnabled(true)
                 binding.playerView.player = engine.player
@@ -1942,9 +2181,47 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                 settings.ambientEnabled = true
                 binding.ambientGlow.glowEnabled = true
             }
+
+            choice.value == "grant_write_settings" -> {
+                runCatching {
+                    startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                            Uri.parse("package:$packageName"),
+                        ),
+                    )
+                }
+                return
+            }
+
+            choice.value == "reset_brightness" -> {
+                val attrs = window.attributes
+                attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = attrs
+                brightnessAccumulator = Float.MIN_VALUE
+                showFeedback("Brightness: system auto")
+            }
+
+            choice.value == "hdr_boost_toggle" -> {
+                hdrWindowBoostEnabled = !hdrWindowBoostEnabled
+                syncWindowHdrMode()
+                showFeedback(if (hdrWindowBoostEnabled) "HDR window mode: On" else "HDR window mode: Off")
+            }
+
+            choice.value == "check_hdr" -> {
+                showInspector(InspectorSheet.Panel.INSPECTION)
+                return
+            }
         }
         startAmbientSampling()
-        if(inspectorSheet.shownPanel==InspectorSheet.Panel.PLAYBACK)panels.populatePlaybackPanel(ambientEnabled,doubleTapJumpMs)
+        if (inspectorSheet.shownPanel == InspectorSheet.Panel.PLAYBACK) {
+            panels.populatePlaybackPanel(
+                ambientEnabled,
+                doubleTapJumpMs,
+                window.attributes.screenBrightness,
+                hdrWindowBoostEnabled,
+            )
+        }
         else populateScalingPanel()
     }
 
@@ -1968,24 +2245,28 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             it.group.id == track.group.id && it.trackIndex == track.trackIndex
         } ?: track
 
-        val updated = player.trackSelectionParameters.buildUpon()
-            .setOverrideForType(current.toOverride())
-            .build()
-        player.trackSelectionParameters = updated
-
         Haptics.touch(binding.gestureLayer)
 
         when (track.type) {
-            MediaTracks.TYPE_AUDIO -> track.language?.let { engine.applyPreferredAudioLanguage(it) }
+            MediaTracks.TYPE_AUDIO -> {
+                // Apply exact audio override and persist it without wiping overrides via buildTrackSelectionParameters().
+                engine.applyPreferredAudioTrack(current, mediaUri?.toString())
+            }
             MediaTracks.TYPE_TEXT -> {
-                // The language preference alone cannot say which of the four `eng` tracks was meant,
-                // so the exact track is remembered too - a rebuild restores it by identity. See
-                // `PlayerEngine.applyPreferredTextTrack`.
+                val updated = player.trackSelectionParameters.buildUpon()
+                    .setOverrideForType(current.toOverride())
+                    .build()
+                player.trackSelectionParameters = updated
                 track.language?.let { engine.applyPreferredSubtitleLanguage(it) }
-                engine.applyPreferredTextTrack(track, mediaUri?.toString())
+                engine.applyPreferredTextTrack(current, mediaUri?.toString())
             }
 
-            else -> Unit
+            else -> {
+                val updated = player.trackSelectionParameters.buildUpon()
+                    .setOverrideForType(current.toOverride())
+                    .build()
+                player.trackSelectionParameters = updated
+            }
         }
     }
 

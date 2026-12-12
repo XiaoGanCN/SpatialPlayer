@@ -129,11 +129,8 @@ object AudioOutputCapability {
      */
     fun verifiedMaxChannels(context: Context, sampleRate: Int = 48_000): Int {
         val advertised = maxChannels(context)
-        // Try the advertised value first, then step down.
-        for (candidate in intArrayOf(advertised, 6, 2)) {
-            if (candidate == 2) return 2
-            if (canOpenTrack(candidate, sampleRate)) return candidate
-        }
+        if (advertised >= 8 && canOpenTrack(8, sampleRate)) return 8
+        if (advertised >= 6 && canOpenTrack(6, sampleRate)) return 6
         return SAFE_CHANNELS
     }
 

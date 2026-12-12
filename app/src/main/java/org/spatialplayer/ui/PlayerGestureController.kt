@@ -44,7 +44,7 @@ class PlayerGestureController(
     private var downX = 0f
     private var lastX = 0f
     private var downY = 0f
-    private var downTime = 0L
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var mode = Mode.NONE
     private var lastY = 0f
     private var lastZoomSpan = 0f
@@ -94,6 +94,8 @@ class PlayerGestureController(
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 cancelPendingSingleTap()
+                mode = Mode.NONE
+                adjustArmed = false
                 val forward = e.x > viewWidth * doubleTapSplitFraction
                 host.onDoubleTap(forward)
                 return true
@@ -160,42 +162,75 @@ class PlayerGestureController(
     }
 
     fun onTouchEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            activePointerId = event.getPointerId(0)
+            downX = event.x
+            downY = event.y
+            lastX = event.x
+            lastY = event.y
+            accumulatedMs = 0.0
+            mode = Mode.UNDECIDED
+        }
+
+        // Run GestureDetector after ACTION_DOWN sets UNDECIDED so onDoubleTap can override mode to NONE.
         gestureDetector.onTouchEvent(event)
 
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downX = event.x
-                downY = event.y
-                lastX = event.x
-                lastY = event.y
-                downTime = System.currentTimeMillis()
-                accumulatedMs = 0.0
-                mode = Mode.UNDECIDED
+        when (action) {
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                cancelPendingSingleTap()
+                if (event.pointerCount >= 2) {
+                    if (mode == Mode.SEEK) host.onScrubCancel()
+                    mode = Mode.ZOOM
+                    adjustArmed = false
+                    lastZoomSpan = span(event)
+                }
             }
 
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                if (event.pointerCount >= 2) {
-                    if(mode==Mode.SEEK)host.onScrubCancel()
-                    mode = Mode.ZOOM
-                    lastZoomSpan = span(event)
+            MotionEvent.ACTION_POINTER_UP -> {
+                val liftedIndex = event.actionIndex
+                val liftedId = event.getPointerId(liftedIndex)
+                if (mode == Mode.ZOOM) {
+                    if (event.pointerCount - 1 >= 2) {
+                        val remaining = (0 until event.pointerCount).filter { it != liftedIndex }
+                        val dx = event.getX(remaining[1]) - event.getX(remaining[0])
+                        val dy = event.getY(remaining[1]) - event.getY(remaining[0])
+                        lastZoomSpan = kotlin.math.hypot(dx, dy)
+                    } else {
+                        lastZoomSpan = 0f
+                        mode = Mode.NONE
+                    }
+                } else if (liftedId == activePointerId) {
+                    val nextIndex = if (liftedIndex == 0) 1 else 0
+                    if (nextIndex < event.pointerCount) {
+                        activePointerId = event.getPointerId(nextIndex)
+                        lastX = event.getX(nextIndex)
+                        lastY = event.getY(nextIndex)
+                    }
                 }
             }
 
             MotionEvent.ACTION_MOVE -> {
                 if (mode == Mode.ZOOM && event.pointerCount >= 2) {
                     val currentSpan = span(event)
-                    if (lastZoomSpan > 0f) {
-                        host.onZoom(currentSpan / lastZoomSpan)
+                    val minSpan = MIN_ZOOM_SPAN_DP * context.resources.displayMetrics.density
+                    if (lastZoomSpan > minSpan && currentSpan > minSpan) {
+                        host.onZoom((currentSpan / lastZoomSpan).coerceIn(0.8f, 1.25f))
                     }
                     lastZoomSpan = currentSpan
                     return true
                 }
 
+                val pointerIndex = event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                val x = event.getX(pointerIndex)
+                val y = event.getY(pointerIndex)
+
                 if (mode == Mode.UNDECIDED) {
-                    val dx = abs(event.x - downX)
-                    val dy = abs(event.y - downY)
+                    val dx = abs(x - downX)
+                    val dy = abs(y - downY)
                     val slop = SLOP_DP * context.resources.displayMetrics.density
                     if (dx > slop || dy > slop) {
+                        cancelPendingSingleTap()
                         mode = when {
                             // Horizontal drags scrub, but not when they began inside the band the
                             // system reserves for its own back gesture.
@@ -216,55 +251,57 @@ class PlayerGestureController(
                         // this pause filters those out without adding perceptible latency to a
                         // deliberate drag.
                         adjustArmed = mode != Mode.SEEK && mode != Mode.NONE
-                        slopCrossedAtMs = System.currentTimeMillis()
-                        when (mode) {
-                            Mode.SEEK -> host.onScrubStart()
-                            Mode.BRIGHTNESS -> host.onBrightnessDelta(0f)
-                            Mode.VOLUME -> host.onVolumeDelta(0f)
-                            else -> Unit
+                        slopCrossedAtMs = event.eventTime
+                        if (mode == Mode.SEEK) {
+                            host.onScrubStart()
                         }
                         // Rebase the reference to the current position: the travel that triggered
                         // the gesture must not also be applied as an adjustment, or the first
                         // update jumps by the whole slop distance.
-                        lastY = event.y
-                        lastX = event.x
+                        lastY = y
+                        lastX = x
                         accumulatedMs = 0.0
                     }
                 }
 
                 // The hold delay is measured from the moment the axis was locked.
                 if (adjustArmed) {
-                    val waited = System.currentTimeMillis() - slopCrossedAtMs
+                    val waited = event.eventTime - slopCrossedAtMs
                     if (waited < ADJUST_HOLD_MS) return true
                     adjustArmed = false
                     // The finger may have travelled far during the hold; treat that travel as
                     // approach, not as an adjustment.
-                    lastY = event.y
-                    lastX = event.x
+                    lastY = y
+                    lastX = x
+                    when (mode) {
+                        Mode.BRIGHTNESS -> host.onBrightnessDelta(0f)
+                        Mode.VOLUME -> host.onVolumeDelta(0f)
+                        else -> Unit
+                    }
                 }
 
                 when (mode) {
                     Mode.SEEK -> {
                         // Accumulate movement since the gesture began, so triggering the gesture
                         // does not itself seek.
-                        accumulatedMs += (event.x-lastX)/context.resources.displayMetrics.density * SEEK_MS_PER_DP
-                        lastX = event.x
+                        accumulatedMs += (x - lastX) / context.resources.displayMetrics.density * SEEK_MS_PER_DP
+                        lastX = x
                         host.onScrubMove(accumulatedMs.toLong())
                     }
 
                     Mode.BRIGHTNESS -> {
                         val delta = clampStep(
-                            (lastY - event.y) / dragReferenceHeight * verticalGain,
+                            (lastY - y) / dragReferenceHeight * verticalGain,
                         )
-                        lastY = event.y
+                        lastY = y
                         if (delta != 0f) host.onBrightnessDelta(delta)
                     }
 
                     Mode.VOLUME -> {
                         val delta = clampStep(
-                            (lastY - event.y) / dragReferenceHeight * verticalGain,
+                            (lastY - y) / dragReferenceHeight * verticalGain,
                         )
-                        lastY = event.y
+                        lastY = y
                         if (delta != 0f) host.onVolumeDelta(delta)
                     }
 
@@ -273,11 +310,13 @@ class PlayerGestureController(
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (action == MotionEvent.ACTION_CANCEL) cancelPendingSingleTap()
                 if (mode == Mode.SEEK) {
-                    if(event.actionMasked==MotionEvent.ACTION_CANCEL)host.onScrubCancel()
+                    if (action == MotionEvent.ACTION_CANCEL) host.onScrubCancel()
                     else host.onScrubStop(accumulatedMs.toLong())
                 }
                 mode = Mode.NONE
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 adjustArmed = false
                 lastZoomSpan = 0f
             }
@@ -354,6 +393,9 @@ class PlayerGestureController(
 
         /** Default vertical sensitivity; see [verticalGain]. */
         const val DEFAULT_VERTICAL_GAIN = 0.30f
+
+        /** Minimum finger separation before pinch ratios are applied. */
+        const val MIN_ZOOM_SPAN_DP = 16f
 
     }
 }

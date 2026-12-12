@@ -127,12 +127,19 @@ object MatroskaChapters {
             }
 
             while (true) {
+                if (Thread.currentThread().isInterrupted) return
                 val element = nextElement(fileEnd) ?: return
                 when (element.id) {
-                    ID_SEGMENT -> readSegment(element, out)
+                    ID_SEGMENT -> {
+                        readSegment(element, out)
+                        if (out.isNotEmpty()) return
+                    }
                     // Chapters belong inside a Segment. Outside one the file is malformed, but
                     // reading them anyway costs nothing.
-                    ID_CHAPTERS -> readChapters(element, out, 0)
+                    ID_CHAPTERS -> {
+                        readChapters(element, out, 0)
+                        if (out.isNotEmpty()) return
+                    }
                     else -> if (!skipBody(element, 0)) return
                 }
             }
@@ -141,9 +148,15 @@ object MatroskaChapters {
         private fun readSegment(segment: Element, out: MutableList<Chapter>) {
             val limit = segment.bodyEnd
             while (true) {
+                if (Thread.currentThread().isInterrupted) return
                 val child = nextElement(limit) ?: return
                 when (child.id) {
-                    ID_CHAPTERS -> readChapters(child, out, 0)
+                    ID_CHAPTERS -> {
+                        readChapters(child, out, 0)
+                        // A Matroska Segment carries at most one Chapters element; stop immediately
+                        // instead of stepping through tens of thousands of media Clusters to EOF.
+                        if (out.isNotEmpty()) return
+                    }
                     // Clusters carry the media, and SeekHead, Info, Tracks, Cues, Tags and
                     // Attachments are irrelevant here. Stepping over a cluster by its declared size
                     // is the whole reason this reader copes with a feature-length file.
@@ -238,9 +251,13 @@ object MatroskaChapters {
                 when (child.id) {
                     ID_CHAP_STRING -> if (title == null) {
                         title = readText(child.size, Charsets.UTF_8)
+                    } else if (!skipBody(child, guard + 1)) {
+                        break
                     }
                     ID_CHAP_LANGUAGE -> if (language == null) {
                         language = readText(child.size, Charsets.US_ASCII)
+                    } else if (!skipBody(child, guard + 1)) {
+                        break
                     }
                     else -> if (!skipBody(child, guard + 1)) break
                 }
@@ -552,19 +569,68 @@ object MatroskaChapters {
      * report a truncated element as fully skipped, hiding the truncation from the parser.
      */
     private class FileSource(private val handle: RandomAccessFile) : Source {
-        override val position: Long get() = handle.filePointer
+        private val fileLength = handle.length()
+        private val buffer = ByteArray(8192)
+        private var bufStart = 0L
+        private var bufPos = 0
+        private var bufLen = 0
 
-        override fun length(): Long = handle.length()
+        override val position: Long get() = bufStart + bufPos
 
-        override fun read(): Int = handle.read()
+        override fun length(): Long = fileLength
 
-        override fun read(into: ByteArray, offset: Int, length: Int): Int =
-            handle.read(into, offset, length)
+        private fun fill(): Boolean {
+            bufStart = handle.filePointer
+            bufPos = 0
+            val n = handle.read(buffer)
+            bufLen = if (n > 0) n else 0
+            return bufLen > 0
+        }
+
+        override fun read(): Int {
+            if (bufPos >= bufLen && !fill()) return -1
+            return buffer[bufPos++].toInt() and 0xFF
+        }
+
+        override fun read(into: ByteArray, offset: Int, length: Int): Int {
+            if (length <= 0) return 0
+            val buffered = bufLen - bufPos
+            if (buffered > 0) {
+                val take = minOf(buffered, length)
+                System.arraycopy(buffer, bufPos, into, offset, take)
+                bufPos += take
+                return take
+            }
+            if (length >= buffer.size) {
+                val n = handle.read(into, offset, length)
+                if (n > 0) {
+                    bufStart = handle.filePointer
+                    bufPos = 0
+                    bufLen = 0
+                }
+                return n
+            }
+            if (!fill()) return -1
+            val take = minOf(bufLen, length)
+            System.arraycopy(buffer, 0, into, offset, take)
+            bufPos = take
+            return take
+        }
 
         override fun skip(count: Long): Long {
-            val available = (handle.length() - handle.filePointer).coerceAtLeast(0L)
+            val pos = position
+            val available = (fileLength - pos).coerceAtLeast(0L)
             val consumed = minOf(count, available)
-            handle.seek(handle.filePointer + consumed)
+            val buffered = (bufLen - bufPos).toLong()
+            if (consumed <= buffered) {
+                bufPos += consumed.toInt()
+            } else {
+                val target = pos + consumed
+                handle.seek(target)
+                bufStart = target
+                bufPos = 0
+                bufLen = 0
+            }
             return consumed
         }
     }

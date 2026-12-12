@@ -44,6 +44,8 @@ class SpatialRenderersFactory(
     private val upmixMode: UpmixMode = UpmixMode.SURROUND,
     /** The manual mapping, used when [upmixMode] is `ADVANCED`. */
     private val upmixMatrix: UpmixMatrix = UpmixMatrix.DEFAULT,
+    /** Real-time audio pre-gain in dB. */
+    private val audioPreGainDb: Float = 0f,
 ) : NextRenderersFactory(context) {
 
     init {
@@ -96,29 +98,41 @@ class SpatialRenderersFactory(
     var upmixProcessor: StereoUpmixProcessor? = null
         private set
 
+    var preGainProcessor: AudioPreGainProcessor? = null
+        private set
+
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,
         enableAudioTrackPlaybackParams: Boolean,
     ): AudioSink {
-        if (!spatialEnabled) {
+        val needPreGain = kotlin.math.abs(audioPreGainDb) >= 0.05f
+        if (!spatialEnabled && !needPreGain) {
             return requireNotNull(
                 super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams),
             ) { "default audio sink unavailable" }
         }
 
-        Log.i(TAG, "building audio sink with the stereo upmix in the chain")
+        val processors = ArrayList<androidx.media3.common.audio.AudioProcessor>(2)
+        if (spatialEnabled) {
+            Log.i(TAG, "building audio sink with the stereo upmix in the chain")
+            processors += StereoUpmixProcessor(
+                matrix = upmixMatrix,
+                mode = upmixMode,
+                canRenderSixChannels = { sampleRate ->
+                    AudioOutputCapability.canOpenTrack(6, sampleRate)
+                },
+            ).also { upmixProcessor = it }
+        }
+        val gain = AudioPreGainProcessor(audioPreGainDb).also { preGainProcessor = it }
+        processors += gain
+        if (needPreGain) {
+            Log.i(TAG, "building audio sink with pre-gain ${audioPreGainDb} dB")
+        }
+
         return DefaultAudioSink.Builder(context)
             .setAudioProcessorChain(
-                DefaultAudioSink.DefaultAudioProcessorChain(
-                    StereoUpmixProcessor(
-                        matrix = upmixMatrix,
-                        mode = upmixMode,
-                        canRenderSixChannels = { sampleRate ->
-                            AudioOutputCapability.canOpenTrack(6, sampleRate)
-                        },
-                    ).also { upmixProcessor = it },
-                ),
+                DefaultAudioSink.DefaultAudioProcessorChain(*processors.toTypedArray()),
             )
             // Off, for the reason above - not a preference.
             .setEnableFloatOutput(false)

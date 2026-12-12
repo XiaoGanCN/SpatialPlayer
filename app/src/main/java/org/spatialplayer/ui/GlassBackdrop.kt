@@ -15,12 +15,15 @@ object GlassBackdrop {
         var video: VideoGlassBackdrop? = null
         var videoOwner: View? = null
         val visibleBounds = android.graphics.Rect()
+        var vto: ViewTreeObserver? = null
         lateinit var redraw: ViewTreeObserver.OnPreDrawListener
         lateinit var scroll: ViewTreeObserver.OnScrollChangedListener
     }
     private val scenes = IdentityHashMap<View, Scene>()
     private val owners = IdentityHashMap<View, Scene>()
     private val capture = BackdropCapture()
+    private val drawOrigin = IntArray(2)
+    private val drawPosition = IntArray(2)
     private var depth = 0
     val capturing: Boolean get() = depth > 0
     private var snapshotDepth=0
@@ -33,15 +36,22 @@ object GlassBackdrop {
         if (owners.containsKey(view)) unwatch(view)
         val scene = scenes[root] ?: Scene(root, activityRoot(view)).also { scene ->
             scenes[root] = scene
-            scene.scroll = ViewTreeObserver.OnScrollChangedListener { invalidatePanes(scene,positionOnly=true) }
-            root.viewTreeObserver.addOnScrollChangedListener(scene.scroll)
-            scene.redraw=ViewTreeObserver.OnPreDrawListener {
-                if(scene.video?.geometryChanged()==true)related(root).forEach {invalidatePanes(it)}
-                if(capture.contentDirty(root))invalidatePanes(scene)
-                scene.panes.forEach {org.spatialplayer.ui.backdrop.NativeBackdropRenderer.invalidateMoved(it)}
+            val observer = root.viewTreeObserver
+            scene.vto = observer
+            scene.scroll = ViewTreeObserver.OnScrollChangedListener { invalidatePanes(scene, positionOnly = true) }
+            observer.addOnScrollChangedListener(scene.scroll)
+            scene.redraw = ViewTreeObserver.OnPreDrawListener {
+                if (scene.video?.geometryChanged() == true) {
+                    forEachRelated(root) { invalidatePanes(it, fromVideo = true) }
+                }
+                if (!videoReady(scene)) {
+                    val source = scene.activityRoot?.takeIf { it !== root } ?: root
+                    if (capture.contentDirty(source)) invalidatePanes(scene)
+                }
+                scene.panes.forEach { org.spatialplayer.ui.backdrop.NativeBackdropRenderer.invalidateMoved(it) }
                 true
             }
-            root.viewTreeObserver.addOnPreDrawListener(scene.redraw)
+            observer.addOnPreDrawListener(scene.redraw)
         }
         scene.panes.add(view)
         owners[view] = scene
@@ -49,52 +59,125 @@ object GlassBackdrop {
     }
     fun unwatch(view: View) {
         val scene = owners.remove(view) ?: return
-        val root = scene.root
         scene.panes.remove(view)
+        cleanupSceneIfEmpty(scene)
+    }
+    private fun cleanupSceneIfEmpty(scene: Scene) {
         if (scene.panes.isNotEmpty() || scene.video != null) return
-        if (root.viewTreeObserver.isAlive) {
-            root.viewTreeObserver.removeOnScrollChangedListener(scene.scroll)
-            root.viewTreeObserver.removeOnPreDrawListener(scene.redraw)
+        val observer = scene.vto?.takeIf { it.isAlive } ?: scene.root.viewTreeObserver.takeIf { it.isAlive }
+        if (observer != null) {
+            observer.removeOnScrollChangedListener(scene.scroll)
+            observer.removeOnPreDrawListener(scene.redraw)
         }
-        scenes.remove(root)
+        scene.vto = null
+        scenes.remove(scene.root)
     }
     internal fun video(owner: View, video: VideoGlassBackdrop?) {
-        watch(owner)
-        scenes[owner.rootView]?.let { scene ->
-            if (video != null || scene.videoOwner === owner) {
+        if (video != null) {
+            watch(owner)
+            scenes[owner.rootView]?.let { scene ->
                 scene.video = video
-                scene.videoOwner = if (video != null) owner else null
+                scene.videoOwner = owner
             }
+            return
+        }
+        val scene = scenes[owner.rootView] ?: owners[owner] ?: return
+        if (scene.videoOwner === owner) {
+            scene.video = null
+            scene.videoOwner = null
+            cleanupSceneIfEmpty(scene)
         }
     }
     internal var videoPreviewFrames = 0L
         private set
-    private fun related(owner: View) = scenes.values.filter { it.root === owner.rootView || it.activityRoot === owner.rootView }
-    internal fun videoDebug(owner: View) = related(owner).mapNotNull { it.video?.debugState() }.joinToString()
-    internal fun videoReady(owner: View): Boolean = (scenes[owner.rootView]?.video ?: activityRoot(owner)?.let { scenes[it]?.video })?.hasFrame == true
+    private inline fun forEachRelated(owner: View, block: (Scene) -> Unit) {
+        val root = owner.rootView
+        for (scene in scenes.values) {
+            if (scene.root === root || scene.activityRoot === root) block(scene)
+        }
+    }
+    internal fun videoDebug(owner: View): String {
+        val out = StringBuilder()
+        forEachRelated(owner) { scene ->
+            val state = scene.video?.debugState() ?: return@forEachRelated
+            if (out.isNotEmpty()) out.append(", ")
+            out.append(state)
+        }
+        return out.toString()
+    }
+    private fun videoReady(scene: Scene): Boolean =
+        (scene.video ?: scene.activityRoot?.let { scenes[it]?.video })?.hasFrame == true
+    internal fun videoReady(owner: View): Boolean {
+        val scene = scenes[owner.rootView]
+        if (scene != null) return videoReady(scene)
+        return activityRoot(owner)?.let { scenes[it]?.video }?.hasFrame == true
+    }
     internal fun invalidateVideo(owner: View) {
         videoPreviewFrames++
-        related(owner).forEach { invalidatePanes(it) }
+        forEachRelated(owner) { invalidatePanes(it, fromVideo = true) }
     }
-    private fun invalidatePanes(scene: Scene,positionOnly:Boolean=false) {
+    private fun invalidatePanes(scene: Scene, positionOnly: Boolean = false, fromVideo: Boolean = false) {
         scene.panes.forEach { pane ->
-            if(pane.isShown && pane.getLocalVisibleRect(scene.visibleBounds)) {
-                if(positionOnly)org.spatialplayer.ui.backdrop.NativeBackdropRenderer.invalidatePosition(pane)
-                else org.spatialplayer.ui.backdrop.NativeBackdropRenderer.invalidate(pane)
-                pane.invalidate()
+            if (pane is TopFadeBlurView && pane.contentOnly) return@forEach
+            if (pane.isShown && pane.getLocalVisibleRect(scene.visibleBounds)) {
+                val handled = if (positionOnly) {
+                    org.spatialplayer.ui.backdrop.NativeBackdropRenderer.invalidatePosition(pane)
+                } else {
+                    org.spatialplayer.ui.backdrop.NativeBackdropRenderer.invalidate(pane)
+                }
+                if (!handled || (!positionOnly && fromVideo && pane is TopFadeBlurView)) {
+                    pane.invalidate()
+                }
+            }
+        }
+    }
+    internal fun invalidateRegion(scrolledView: View) {
+        val scene = scenes[scrolledView.rootView] ?: return
+        if (videoReady(scene)) return
+        scrolledView.getLocationOnScreen(drawOrigin)
+        val sl = drawOrigin[0]
+        val st = drawOrigin[1]
+        val sr = sl + scrolledView.width
+        val sb = st + scrolledView.height
+        if (sr <= sl || sb <= st) return
+        scene.panes.forEach { pane ->
+            if (pane is TopFadeBlurView && pane.contentOnly) return@forEach
+            if (!pane.isShown || !pane.getLocalVisibleRect(scene.visibleBounds)) return@forEach
+            pane.getLocationOnScreen(drawPosition)
+            val pl = drawPosition[0]
+            val pt = drawPosition[1]
+            val pr = pl + pane.width
+            val pb = pt + pane.height
+            if (pr > sl && pl < sr && pb > st && pt < sb) {
+                val handled = org.spatialplayer.ui.backdrop.NativeBackdropRenderer.invalidate(pane)
+                if (!handled) pane.invalidate()
             }
         }
     }
     internal fun materialChanged(owner:View) {
         // Selection changes affect the header snapshot, not the physical scene behind every lens.
-        owners[owner]?.panes?.filterIsInstance<TopFadeBlurView>()?.forEach {it.invalidateContent()}
+        val scene = owners[owner] ?: return
+        for (pane in scene.panes) {
+            if (pane is TopFadeBlurView) pane.invalidateContent()
+        }
     }
-    internal fun hasVisiblePanes(owner: View): Boolean = related(owner).any { scene -> scene.panes.any { it.isShown && it.alpha > .01f } }
+    internal fun hasVisiblePanes(owner: View): Boolean {
+        val root = owner.rootView
+        for (scene in scenes.values) {
+            if (scene.root === root || scene.activityRoot === root) {
+                for (pane in scene.panes) {
+                    if (pane is TopFadeBlurView && pane.contentOnly) continue
+                    if (pane.isShown && pane.alpha > .01f) return true
+                }
+            }
+        }
+        return false
+    }
 
     internal fun draw(canvas: Canvas, owner: View) {
         val root = owner.rootView
         val scene = scenes[root]
-        val video = scene?.video ?: activityRoot(owner)?.let { scenes[it]?.video }
+        val video = scene?.video ?: (scene?.activityRoot ?: activityRoot(owner))?.let { scenes[it]?.video }
         if (video?.hasFrame == true) {
             canvas.drawColor(Color.BLACK)
             video.draw(canvas, owner)
@@ -102,12 +185,12 @@ object GlassBackdrop {
         }
         if (root === owner) { canvas.drawColor(0xFF14171B.toInt()); return }
         val source = scene?.activityRoot?.takeIf { it !== root } ?: root
-        val origin = IntArray(2)
-        val position = IntArray(2)
-        source.getLocationOnScreen(origin)
-        owner.getLocationOnScreen(position)
+        source.getLocationOnScreen(drawOrigin)
+        owner.getLocationOnScreen(drawPosition)
+        val dx = (drawOrigin[0] - drawPosition[0]).toFloat()
+        val dy = (drawOrigin[1] - drawPosition[1]).toFloat()
         val save = canvas.save()
-        canvas.translate((origin[0] - position[0]).toFloat(), (origin[1] - position[1]).toFloat())
+        canvas.translate(dx, dy)
         depth++
         try { capture.draw(canvas, source, owner, includeGlass = source !== root) } finally { depth--; canvas.restoreToCount(save) }
     }

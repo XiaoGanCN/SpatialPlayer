@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512">
+  <defs>
+    <clipPath id="squircle">
+      <rect x="18" y="18" width="72" height="72" rx="18" ry="18"/>
+    </clipPath>
+    <linearGradient id="bg" x1="12" y1="6" x2="96" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111928"/>
+      <stop offset="50%" stop-color="#0A0F1A"/>
+      <stop offset="100%" stop-color="#05070B"/>
+    </linearGradient>
+    <radialGradient id="bloom1" cx="36" cy="32" r="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#05070B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bloom2" cx="76" cy="78" r="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5E5CE6" stop-opacity="0.19"/>
+      <stop offset="50%" stop-color="#0A84FF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#05070B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="halo" cx="54" cy="54" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.26"/>
+      <stop offset="55%" stop-color="#5AC8FA" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arcL" x1="30" y1="36" x2="30" y2="72" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5F3FC" stop-opacity="0.60"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.40"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0.30"/>
+    </linearGradient>
+    <linearGradient id="arcR" x1="68" y1="30" x2="76" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B8F2FF"/>
+      <stop offset="50%" stop-color="#4CC2FF"/>
+      <stop offset="100%" stop-color="#0A84FF"/>
+    </linearGradient>
+    <linearGradient id="lens" x1="37" y1="35" x2="71" y2="73" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="50%" stop-color="#64D2FF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0.22"/>
+    </linearGradient>
+    <radialGradient id="caustic" cx="46" cy="43" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#70D7FF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="36" y1="37" x2="72" y2="71" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.86"/>
+      <stop offset="50%" stop-color="#80D8FF" stop-opacity="0.19"/>
+      <stop offset="100%" stop-color="#64D2FF" stop-opacity="0.47"/>
+    </linearGradient>
+    <linearGradient id="play" x1="46.5" y1="44" x2="63.5" y2="63.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#F0F8FF"/>
+      <stop offset="100%" stop-color="#CBE8FF"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <rect width="108" height="108" fill="url(#bg)"/>
+    <rect width="108" height="108" fill="url(#bloom1)"/>
+    <rect width="108" height="108" fill="url(#bloom2)"/>
+    <circle cx="54" cy="54" r="28" fill="url(#halo)"/>
+    <path d="M34.31,71.73 A26.5,26.5 0 0,1 34.31,36.27" fill="none" stroke="url(#arcL)" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M70.31,33.12 A26.5,26.5 0 0,1 72.41,73.06" fill="none" stroke="url(#arcR)" stroke-width="4.2" stroke-linecap="round"/>
+    <circle cx="54" cy="54" r="20" fill="url(#lens)"/>
+    <circle cx="54" cy="54" r="18" fill="url(#caustic)"/>
+    <circle cx="54" cy="54" r="20" fill="none" stroke="url(#rim)" stroke-width="1.45"/>
+    <path d="M49.5,45.6 C48.0,44.7 46.7,45.5 46.7,47.3 L46.7,62.7 C46.7,64.5 48.0,65.3 49.5,64.4 L62.9,56.7 C64.4,55.9 64.4,54.1 62.9,53.3 Z" fill="#050B18" fill-opacity="0.22"/>
+    <path d="M49.5,44.6 C48.0,43.7 46.7,44.5 46.7,46.3 L46.7,61.7 C46.7,63.5 48.0,64.3 49.5,63.4 L62.9,55.7 C64.4,54.9 64.4,53.1 62.9,52.3 Z" fill="url(#play)"/>
+  </g>
+</svg>

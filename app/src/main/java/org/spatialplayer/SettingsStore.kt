@@ -20,8 +20,9 @@ import org.spatialplayer.media.UpmixMode
  */
 class SettingsStore(context: Context) {
 
+    private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
     // ------------------------------------------------------------------ playback
 
@@ -35,23 +36,50 @@ class SettingsStore(context: Context) {
         get() = prefs.getLong(KEY_JUMP_MS, DEFAULT_JUMP_MS).coerceIn(MIN_JUMP_MS, MAX_JUMP_MS)
         set(value) {
             val clamped = value.coerceIn(MIN_JUMP_MS, MAX_JUMP_MS)
-            prefs.edit().putLong(KEY_JUMP_MS, clamped).apply()
+            if (clamped != doubleTapJumpMs) prefs.edit().putLong(KEY_JUMP_MS, clamped).apply()
         }
 
     /** Which decoder profile the player builds its renderers from. See `DecoderProfile`. */
     var decoderProfile: String
         get() = prefs.getString(KEY_DECODER_PROFILE, null) ?: DEFAULT_DECODER_PROFILE
-        set(value) = prefs.edit().putString(KEY_DECODER_PROFILE, value).apply()
+        set(value) {
+            if (value != decoderProfile) prefs.edit().putString(KEY_DECODER_PROFILE, value).apply()
+        }
 
-    /** Whether the app asks the platform to spatialise multichannel audio. */
+    /** Spatial routing mode: `AUTO` (head-tracking devices only), `ON` (manual), or `OFF` (manual). */
+    var spatialMode: String
+        get() = prefs.getString(KEY_SPATIAL_MODE, null) ?: SPATIAL_MODE_AUTO
+        set(value) {
+            val normalized = when (value) {
+                SPATIAL_MODE_ON, SPATIAL_MODE_OFF, SPATIAL_MODE_AUTO -> value
+                else -> SPATIAL_MODE_AUTO
+            }
+            if (normalized != spatialMode) {
+                prefs.edit().putString(KEY_SPATIAL_MODE, normalized).apply()
+            }
+        }
+
+    /** Effective spatial-audio preference; writing sets a manual override (`ON` / `OFF`). */
     var spatialEnabled: Boolean
-        get() = prefs.getBoolean(KEY_SPATIAL, true)
-        set(value) = prefs.edit().putBoolean(KEY_SPATIAL, value).apply()
+        get() = when (spatialMode) {
+            SPATIAL_MODE_ON -> true
+            SPATIAL_MODE_OFF -> false
+            else -> org.spatialplayer.media.DeviceCapabilities.shouldAutoEnableSpatial(appContext)
+        }
+        set(value) {
+            val mode = if (value) SPATIAL_MODE_ON else SPATIAL_MODE_OFF
+            prefs.edit()
+                .putString(KEY_SPATIAL_MODE, mode)
+                .putBoolean(KEY_SPATIAL, value)
+                .apply()
+        }
 
     /** Whether the ambient wash behind the picture is drawn. */
     var ambientEnabled: Boolean
         get() = prefs.getBoolean(KEY_AMBIENT, true)
-        set(value) = prefs.edit().putBoolean(KEY_AMBIENT, value).apply()
+        set(value) {
+            if (value != ambientEnabled) prefs.edit().putBoolean(KEY_AMBIENT, value).apply()
+        }
 
     // ------------------------------------------------------------------ gestures
 
@@ -66,7 +94,7 @@ class SettingsStore(context: Context) {
             .coerceIn(MIN_VERTICAL_GAIN, MAX_VERTICAL_GAIN)
         set(value) {
             val clamped = value.coerceIn(MIN_VERTICAL_GAIN, MAX_VERTICAL_GAIN)
-            prefs.edit().putFloat(KEY_VERTICAL_GAIN, clamped).apply()
+            if (clamped != verticalGain) prefs.edit().putFloat(KEY_VERTICAL_GAIN, clamped).apply()
         }
 
     // ------------------------------------------------------------------ subtitles
@@ -77,7 +105,7 @@ class SettingsStore(context: Context) {
             .coerceIn(MIN_SUBTITLE_SIZE, MAX_SUBTITLE_SIZE)
         set(value) {
             val clamped = value.coerceIn(MIN_SUBTITLE_SIZE, MAX_SUBTITLE_SIZE)
-            prefs.edit().putFloat(KEY_SUBTITLE_SIZE, clamped).apply()
+            if (clamped != subtitleSizeSp) prefs.edit().putFloat(KEY_SUBTITLE_SIZE, clamped).apply()
         }
 
     /** How far up from the bottom of the window subtitles sit, as a fraction of its height. */
@@ -86,7 +114,7 @@ class SettingsStore(context: Context) {
             .coerceIn(0f, MAX_SUBTITLE_POSITION)
         set(value) {
             val clamped = value.coerceIn(0f, MAX_SUBTITLE_POSITION)
-            prefs.edit().putFloat(KEY_SUBTITLE_POSITION, clamped).apply()
+            if (clamped != subtitlePositionFraction) prefs.edit().putFloat(KEY_SUBTITLE_POSITION, clamped).apply()
         }
 
     /**
@@ -132,9 +160,19 @@ class SettingsStore(context: Context) {
 
     /** The manual mapping; see `UpmixMatrix`. */
     var upmixMatrix: String
-        get() = prefs.getString(KEY_UPMIX_MATRIX, UpmixMatrix.DEFAULT.encode())
-            ?: UpmixMatrix.DEFAULT.encode()
-        set(value) = prefs.edit().putString(KEY_UPMIX_MATRIX, value).apply()
+        get() = prefs.getString(KEY_UPMIX_MATRIX, null) ?: DEFAULT_UPMIX_MATRIX
+        set(value) {
+            if (value != upmixMatrix) prefs.edit().putString(KEY_UPMIX_MATRIX, value).apply()
+        }
+
+    /** Real-time audio pre-gain in dB (-12 to +18 dB). */
+    var audioPreGainDb: Float
+        get() = prefs.getFloat(KEY_AUDIO_PRE_GAIN_DB, DEFAULT_AUDIO_PRE_GAIN_DB)
+            .coerceIn(MIN_AUDIO_PRE_GAIN_DB, MAX_AUDIO_PRE_GAIN_DB)
+        set(value) {
+            val clamped = value.coerceIn(MIN_AUDIO_PRE_GAIN_DB, MAX_AUDIO_PRE_GAIN_DB)
+            if (clamped != audioPreGainDb) prefs.edit().putFloat(KEY_AUDIO_PRE_GAIN_DB, clamped).apply()
+        }
 
     companion object {
         const val FILE = "spatial_player"
@@ -142,6 +180,10 @@ class SettingsStore(context: Context) {
         const val KEY_JUMP_MS = "double_tap_jump_ms"
         const val KEY_DECODER_PROFILE = "decoder_profile"
         const val KEY_SPATIAL = "spatial_enabled"
+        const val KEY_SPATIAL_MODE = "spatial_mode"
+        const val SPATIAL_MODE_AUTO = "AUTO"
+        const val SPATIAL_MODE_ON = "ON"
+        const val SPATIAL_MODE_OFF = "OFF"
         const val KEY_AMBIENT = "ambient_enabled"
         const val KEY_VERTICAL_GAIN = "vertical_gain"
         const val KEY_SUBTITLE_SIZE = "subtitle_size_sp"
@@ -155,6 +197,12 @@ class SettingsStore(context: Context) {
         const val KEY_BACKGROUND_AUDIO = "background_audio"
 
         const val KEY_BACKGROUND_VIDEO = "background_video"
+
+        const val KEY_AUDIO_PRE_GAIN_DB = "audio_pre_gain_db"
+
+        const val DEFAULT_AUDIO_PRE_GAIN_DB = 0f
+        const val MIN_AUDIO_PRE_GAIN_DB = -12f
+        const val MAX_AUDIO_PRE_GAIN_DB = 18f
 
         const val DEFAULT_JUMP_MS = 10_000L
         const val MIN_JUMP_MS = 1_000L
@@ -177,5 +225,6 @@ class SettingsStore(context: Context) {
          */
 
         val DEFAULT_DECODER_PROFILE: String = DecoderProfile.AUTO.name
+        val DEFAULT_UPMIX_MATRIX: String by lazy { UpmixMatrix.DEFAULT.encode() }
     }
 }

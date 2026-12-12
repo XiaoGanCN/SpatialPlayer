@@ -23,6 +23,13 @@
         android:id="@+id/gestureLayer"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
+    <org.spatialplayer.ui.AppleBufferingView
+        android:id="@+id/bufferingIndicator"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="@drawable/bg_glass_panel"
+        android:visibility="gone" />
     <TextView
         android:id="@+id/seekFeedback"
         android:layout_width="wrap_content"

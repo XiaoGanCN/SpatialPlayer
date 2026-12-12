@@ -24,7 +24,7 @@ internal object SmoothCorners {
         when(outline) {
             is Outline.Generic -> result.set(outline.path.asAndroidPath())
             is Outline.Rectangle -> result.addRect(0f,0f,rect.width(),rect.height(),Path.Direction.CW)
-            is Outline.Rounded -> result.addRoundRect(RectF(0f,0f,rect.width(),rect.height()),radius,radius,Path.Direction.CW)
+            is Outline.Rounded -> result.addRoundRect(0f,0f,rect.width(),rect.height(),radius,radius,Path.Direction.CW)
         }
         result.offset(rect.left,rect.top)
         return result
@@ -33,7 +33,8 @@ internal object SmoothCorners {
 internal class SmoothMask(private val radius: Float):Drawable() {
     private val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply {color=android.graphics.Color.WHITE}
     private val path=Path()
-    override fun onBoundsChange(bounds:android.graphics.Rect) {SmoothCorners.path(RectF(bounds),radius,path)}
+    private val boundsF=RectF()
+    override fun onBoundsChange(bounds:android.graphics.Rect) {boundsF.set(bounds);SmoothCorners.path(boundsF,radius,path)}
     override fun draw(canvas:Canvas){canvas.drawPath(path,paint)}
     override fun setAlpha(alpha:Int){paint.alpha=alpha;invalidateSelf()}
     override fun setColorFilter(filter:ColorFilter?){paint.colorFilter=filter;invalidateSelf()}

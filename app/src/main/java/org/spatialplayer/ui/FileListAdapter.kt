@@ -29,7 +29,10 @@ class FileListAdapter(
     }
 
     fun pausePreviews() { thumbnails?.pause() }
-    fun resumePreviews() { thumbnails?.resume(); notifyDataSetChanged() }
+    fun resumePreviews() {
+        thumbnails?.resume()
+        if (items.isNotEmpty()) notifyItemRangeChanged(0, items.size)
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
         val view = LayoutInflater.from(parent.context)
@@ -89,28 +92,23 @@ class FileListAdapter(
             }
 
             if (thumbnails != null) {
-                icon.setPadding(0, 0, 0, 0)
-                // A decoded frame fills the 16:9 slot. Cover art is square, so its *bounds* are made
-                // square too: drawing a square inside a 16:9 frame leaves two dead panels of frame
-                // either side, which reads as a broken image rather than as a cover.
-                //
-                // The end margin makes up the difference, so the text still starts at the same x for
-                // both kinds of row - a mixed list must not have its titles stepping in and out.
+                if (icon.paddingLeft != 0 || icon.paddingTop != 0 || icon.paddingRight != 0 || icon.paddingBottom != 0) {
+                    icon.setPadding(0, 0, 0, 0)
+                }
                 val density = itemView.resources.displayMetrics.density
+                val targetW = ((if (isAudio) AUDIO_ART_DP else VIDEO_SLOT_DP) * density).toInt()
+                val targetH = ((if (isAudio) AUDIO_ART_DP else VIDEO_SLOT_HEIGHT_DP) * density).toInt()
                 val params = icon.layoutParams
-                if (isAudio) {
-                    params.width = (AUDIO_ART_DP * density).toInt()
-                    params.height = (AUDIO_ART_DP * density).toInt()
-                    (params as? ViewGroup.MarginLayoutParams)?.marginEnd =
-                        0
-                    icon.scaleType = ImageView.ScaleType.CENTER_CROP
-                } else {
-                    params.width = (VIDEO_SLOT_DP * density).toInt()
-                    params.height = (VIDEO_SLOT_HEIGHT_DP * density).toInt()
-                    (params as? ViewGroup.MarginLayoutParams)?.marginEnd = 0
+                val marginParams = params as? ViewGroup.MarginLayoutParams
+                if (params.width != targetW || params.height != targetH || (marginParams != null && marginParams.marginEnd != 0)) {
+                    params.width = targetW
+                    params.height = targetH
+                    marginParams?.marginEnd = 0
+                    icon.layoutParams = params
+                }
+                if (icon.scaleType != ImageView.ScaleType.CENTER_CROP) {
                     icon.scaleType = ImageView.ScaleType.CENTER_CROP
                 }
-                icon.layoutParams = params
                 thumbnails.load(entry.uri, entry.mimeType, isAudio, icon, placeholder)
             } else {
                 // An icon needs its own inset and must not be cropped.

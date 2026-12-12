@@ -98,7 +98,10 @@ internal class GlassLensRenderer {
                 // The curvature tends to zero where a corner meets a straight edge.
                 // Round buttons/capsules keep their exact circular distance function.
                 if (rx < min(b.x, b.y) - 0.5 && rx > 0.5) {
-                    float norm = pow(pow(v.x, 2.4) + pow(v.y, 2.4), 1.0 / 2.4);
+                    float px = v.x > 0.0 ? pow(v.x, 2.4) : 0.0;
+                    float py = v.y > 0.0 ? pow(v.y, 2.4) : 0.0;
+                    float sum = px + py;
+                    float norm = sum > 0.0 ? pow(sum, 1.0 / 2.4) : 0.0;
                     return norm + min(max(q.x, q.y), 0.0) - rx;
                 }
                 return length(v) + min(max(q.x, q.y), 0.0) - rx;
@@ -420,12 +423,15 @@ internal class GlassLensRenderer {
             // 见 layerNode 的说明：带效果的节点画进外层合成节点，让着色器的输出区覆盖整个录制区
             renderNode.setPosition(0, 0, recW, recH)
             recordBackdrop(glassView, margin, recW, recH, backdrop)
+            val needLayerRecord = !layerNode.hasDisplayList() || layerNode.width != recW || layerNode.height != recH
             layerNode.setPosition(-margin, -margin, width + margin, height + margin)
-            val layerCanvas = layerNode.beginRecording(recW, recH)
-            try {
-                layerCanvas.drawRenderNode(renderNode)
-            } finally {
-                layerNode.endRecording()
+            if (needLayerRecord) {
+                val layerCanvas = layerNode.beginRecording(recW, recH)
+                try {
+                    layerCanvas.drawRenderNode(renderNode)
+                } finally {
+                    layerNode.endRecording()
+                }
             }
             canvas.drawRenderNode(layerNode)
         } else {
@@ -552,19 +558,27 @@ internal class GlassLensRenderer {
 
         val lens = RenderEffect.createRuntimeShaderEffect(sh, "content")
         return if (p.blurRadius > 0.01f) {
-            RenderEffect.createChainEffect(
-                lens,
-                RenderEffect.createBlurEffect(p.blurRadius, p.blurRadius, Shader.TileMode.CLAMP)
-            )
+            val blur = cachedBlurEffect?.takeIf { cachedBlurRadius == p.blurRadius }
+                ?: RenderEffect.createBlurEffect(p.blurRadius, p.blurRadius, Shader.TileMode.CLAMP).also {
+                    cachedBlurEffect = it
+                    cachedBlurRadius = p.blurRadius
+                }
+            RenderEffect.createChainEffect(lens, blur)
         } else {
             lens
         }
     }
 
+    private var cachedBlurEffect: RenderEffect? = null
+    private var cachedBlurRadius = Float.NaN
+
     fun release() {
+        renderNode.setRenderEffect(null)
         renderNode.discardDisplayList()
         layerNode.discardDisplayList()
         shader = null
+        cachedBlurEffect = null
+        cachedBlurRadius = Float.NaN
         lastParams = null
     }
 }

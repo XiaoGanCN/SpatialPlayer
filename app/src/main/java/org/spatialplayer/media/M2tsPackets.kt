@@ -11,17 +11,20 @@ internal object M2tsPackets {
         for (start in 0 until count-191 step 192) {
             val p=start+4
             if (bytes[p+1].toInt() and 0x40 == 0) continue
+            if (bytes[p+3].toInt() and 0x10 == 0) continue
             var pos=p+4
             if (bytes[p+3].toInt() and 0x20 != 0) pos+=1+(bytes[p+4].toInt() and 255)
             if (pos>=p+188) continue
             pos+=1+(bytes[pos].toInt() and 255)
-            if (pos+12>=p+188 || bytes[pos].toInt() != 2) continue
+            if (pos+12>p+188 || bytes[pos].toInt() != 2) continue
+            val sectionLength=((bytes[pos+1].toInt() and 15) shl 8) or (bytes[pos+2].toInt() and 255)
+            val sectionEnd=if(sectionLength>=13) minOf(pos+3+sectionLength-4,p+188) else p+188
             val length=((bytes[pos+10].toInt() and 15) shl 8) or (bytes[pos+11].toInt() and 255)
             val end=pos+12+length
-            if (end>p+188) continue
+            if (end>sectionEnd) continue
             for (i in pos+12 until end-3) if (bytes[i]==72.toByte() && bytes[i+1]==68.toByte() && bytes[i+2]==77.toByte() && bytes[i+3]==86.toByte()) hdmv=true
             var entry=end
-            while (entry+5<=p+188) {
+            while (entry+5<=sectionEnd) {
                 val type=bytes[entry].toInt() and 255
                 val pid=((bytes[entry+1].toInt() and 31) shl 8) or (bytes[entry+2].toInt() and 255)
                 val n=((bytes[entry+3].toInt() and 15) shl 8) or (bytes[entry+4].toInt() and 255)
@@ -41,6 +44,12 @@ internal object M2tsPackets {
         private var limit=0
         private var skip=4+offset
         private var payload=188-offset
+        fun reset(offset: Int = 0) {
+            position = 0
+            limit = 0
+            skip = 4 + offset
+            payload = 188 - offset
+        }
         fun read(target:ByteArray,offset:Int,length:Int):Int {
             if(length==0)return 0
             var written=0

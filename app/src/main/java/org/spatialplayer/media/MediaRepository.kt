@@ -4,9 +4,9 @@ import android.content.ContentUris
 import android.content.Context
 import android.database.Cursor
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
-import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -97,30 +97,54 @@ class MediaRepository(private val context: Context) {
      */
     suspend fun fromTree(treeUri: Uri, maxDepth: Int = 2): List<FileEntry> = withContext(Dispatchers.IO) {
         val out = ArrayList<FileEntry>()
-        val root = runCatching { DocumentFile.fromTreeUri(context, treeUri) }.getOrNull() ?: return@withContext out
-        walk(root, out, 0, maxDepth)
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            ?: return@withContext out
+        walkTree(treeUri, rootDocId, out, 0, maxDepth)
         out.sortedBy { it.displayName.lowercase() }
     }
 
-    private fun walk(dir: DocumentFile, out: MutableList<FileEntry>, depth: Int, maxDepth: Int) {
+    private fun walkTree(
+        treeUri: Uri,
+        parentDocId: String,
+        out: MutableList<FileEntry>,
+        depth: Int,
+        maxDepth: Int,
+    ) {
         if (depth > maxDepth) return
-        val children = runCatching { dir.listFiles() }.getOrNull() ?: return
-        for (child in children) {
-            if (child.isDirectory) {
-                walk(child, out, depth + 1, maxDepth)
-            } else {
-                val name = child.name ?: continue
-                if (!isPlayable(name)) continue
-                val mime = context.contentResolver.getType(child.uri)
-                    ?: mimeForName(name)
-                out += FileEntry(
-                    uri = child.uri,
-                    displayName = name,
-                    sizeBytes = child.length(),
-                    durationMs = 0L,
-                    mimeType = mime,
-                    source = FileEntry.Source.FOLDER,
-                )
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+        runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                if (idCol < 0 || nameCol < 0) return@use
+                while (cursor.moveToNext()) {
+                    val docId = cursor.getString(idCol) ?: continue
+                    val name = cursor.getString(nameCol) ?: continue
+                    val rawMime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+                    if (rawMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        walkTree(treeUri, docId, out, depth + 1, maxDepth)
+                        continue
+                    }
+                    if (!isPlayable(name)) continue
+                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
+                    out += FileEntry(
+                        uri = childUri,
+                        displayName = name,
+                        sizeBytes = size,
+                        durationMs = 0L,
+                        mimeType = rawMime?.takeIf { it.isNotBlank() } ?: mimeForName(name),
+                        source = FileEntry.Source.FOLDER,
+                    )
+                }
             }
         }
     }
@@ -129,17 +153,35 @@ class MediaRepository(private val context: Context) {
     suspend fun findSidecarSubtitles(video: FileEntry): List<Uri> = withContext(Dispatchers.IO) {
         val base = video.displayName.substringBeforeLast('.', video.displayName).lowercase()
         val out = ArrayList<Uri>()
-        // Search the same directory the video lives in, when that is expressible.
-        val parent = runCatching {
-            DocumentFile.fromSingleUri(context, video.uri)?.parentFile
-        }.getOrNull() ?: return@withContext out
-        val siblings = runCatching { parent.listFiles() }.getOrNull() ?: return@withContext out
-        for (sibling in siblings) {
-            val name = sibling.name ?: continue
-            if (!isSubtitle(name)) continue
-            val siblingBase = name.substringBeforeLast('.', name).lowercase()
-            if (siblingBase == base || siblingBase.startsWith("$base.") || base.startsWith("$siblingBase.")) {
-                out += sibling.uri
+        if (!DocumentsContract.isTreeUri(video.uri)) return@withContext out
+        val docId = runCatching { DocumentsContract.getDocumentId(video.uri) }.getOrNull()
+            ?: return@withContext out
+        val treeRootId = runCatching { DocumentsContract.getTreeDocumentId(video.uri) }.getOrNull()
+            ?: return@withContext out
+        val parentDocId = docId.substringBeforeLast('/', "").ifEmpty { treeRootId }
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(video.uri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                if (idCol < 0 || nameCol < 0) return@use
+                while (cursor.moveToNext()) {
+                    val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    val name = cursor.getString(nameCol) ?: continue
+                    if (!isSubtitle(name)) continue
+                    val siblingBase = name.substringBeforeLast('.', name).lowercase()
+                    if (siblingBase == base || siblingBase.startsWith("$base.") || base.startsWith("$siblingBase.")) {
+                        val siblingId = cursor.getString(idCol) ?: continue
+                        out += DocumentsContract.buildDocumentUriUsingTree(video.uri, siblingId)
+                    }
+                }
             }
         }
         out

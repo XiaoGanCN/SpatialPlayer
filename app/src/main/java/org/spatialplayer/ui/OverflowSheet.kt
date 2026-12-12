@@ -16,33 +16,47 @@ class OverflowSheet(private val context: Context) {
     internal fun rootForTest() = panel
     internal fun viewTaggedForTest(tag: String): android.view.View? = panel?.findViewWithTag(tag)
     val isOpen: Boolean get() = dialog?.isShowing == true
-    fun hide() { dialog?.dismiss() }
+    fun hide() {
+        val d = dialog
+        dialog = null
+        panel = null
+        if (d != null && d.isShowing) runCatching { d.dismiss() }
+    }
     internal fun takeWindow():SheetWindow? {
         val window=dialog as? GlassSheetDialog ?: return null
         val pane=panel as? GlassSheetLayout ?: return null
         window.setOnDismissListener(null);window.setOnCancelListener(null)
+        pane.animate().setListener(null).cancel()
+        (pane.getTag(org.spatialplayer.R.id.sheet_height_animation) as? android.animation.ValueAnimator)?.cancel()
+        pane.alpha = 1f
         dialog=null;panel=null
         return SheetWindow(window,pane)
     }
     fun show(actions:List<Action>,dismissed:()->Unit={})=show(actions,dismissed,null)
     internal fun show(actions: List<Action>, dismissed: () -> Unit, reuse:SheetWindow?) {
-        if (isOpen) return
+        if (isOpen) {
+            if (reuse != null && reuse.dialog !== dialog) runCatching { reuse.dialog.dismiss() }
+            return
+        }
         val d = reuse?.dialog ?: GlassSheetDialog(context)
         val layout = reuse?.panel ?: GlassSheetLayout(context, "Playback controls", {d.dismiss()})
         layout.configureHeader("Playback controls",{d.dismiss()},null)
         d.navigateBack={d.dismiss()}
         panel = layout
         layout.replaceContent(true) { column ->
-        for (action in actions) {
+        actions.forEachIndexed { index, action ->
             val row = LinearLayout(context).apply {
-                tag = "overflow_action_${actions.indexOf(action)}"
+                tag = "overflow_action_$index"
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(8), dp(16), dp(8))
                 background = GlassTheme.control(context)
                 setTag(org.spatialplayer.R.id.glass_role, org.spatialplayer.R.id.glass_role_panel)
                 minimumHeight = dp(58)
             }
-            row.addView(ImageView(context).apply { setImageResource(action.iconRes) }, LinearLayout.LayoutParams(dp(24), dp(24)))
+            row.addView(ImageView(context).apply {
+                setImageResource(action.iconRes)
+                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(24), dp(24)))
             row.addView(TextView(context).apply {
                 text = action.label
                 textSize = 16f
@@ -67,7 +81,6 @@ class OverflowSheet(private val context: Context) {
         dialog = d
         GlassTheme.configureSheet(d, minOf(dp(actions.size * 64 + 92), (context.resources.displayMetrics.heightPixels * .78f).toInt()))
         if(!d.isShowing)GlassTheme.showSheet(d,layout)
-        else GlassInstaller.apply(layout)
     }
     private fun dp(value: Int) = GlassTheme.dp(context, value.toFloat())
 }

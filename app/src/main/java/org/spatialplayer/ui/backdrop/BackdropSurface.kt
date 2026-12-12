@@ -22,16 +22,32 @@ import org.spatialplayer.ui.GlassStyle
 import org.spatialplayer.ui.components.InteractiveHighlight
 
 @Composable
-internal fun BackdropSurface(backdrop:Backdrop,style:GlassStyle,pressed:Boolean,density:Float,touch:Offset,interactive:Boolean) {
-    val shape:Shape=if(style.cornerRadiusPx>500*density)Capsule() else RoundedRectangle((style.cornerRadiusPx/density).dp)
+internal fun BackdropSurface(backdrop:Backdrop,style:GlassStyle,pressed:Boolean,density:Float,touch:() -> Offset,interactive:Boolean) {
+    val shape:Shape=remember(style.cornerRadiusPx,density) {
+        if(style.cornerRadiusPx>500*density)Capsule() else RoundedRectangle((style.cornerRadiusPx/density).dp)
+    }
     val light=LocalGlassAngle.current
     val scope=rememberCoroutineScope()
-    val interaction=remember(scope) {InteractiveHighlight(scope)}
-    LaunchedEffect(pressed) {if(interactive && pressed)interaction.pressAt(touch) else interaction.release()}
-    LaunchedEffect(touch) {if(interactive && pressed)interaction.moveTo(touch)}
+    val interaction=if(interactive) remember(scope) {InteractiveHighlight(scope)} else null
+    if(interaction!=null) {
+        var everPressed by remember(interaction) { mutableStateOf(false) }
+        LaunchedEffect(pressed) {
+            if(pressed) {
+                everPressed = true
+                interaction.pressAt(touch())
+            } else if(everPressed) {
+                interaction.release()
+            }
+        }
+        LaunchedEffect(interaction, pressed) {
+            if(pressed) {
+                snapshotFlow { touch() }.collect { interaction.moveTo(it) }
+            }
+        }
+    }
     // The native owner supplies centered scaling for both material and foreground. Transforming
     // only this Compose layer also shifts positionInRoot(), moving the sampled image on DOWN.
-    Box(Modifier.fillMaxSize().clip(shape).drawBackdrop(
+    Box(Modifier.fillMaxSize().then(if(interactive) Modifier.clip(shape) else Modifier).drawBackdrop(
         backdrop=backdrop,
         shape={shape},
         effects={
@@ -46,5 +62,5 @@ internal fun BackdropSurface(backdrop:Backdrop,style:GlassStyle,pressed:Boolean,
             if(style.body!=0)drawRect(Color(style.body))
             if(style.dimAmount>0f)drawRect(Color.Black.copy(alpha=style.dimAmount))
         }
-    ).then(if(interactive)interaction.modifier else Modifier))
+    ).then(interaction?.modifier ?: Modifier))
 }

@@ -17,7 +17,7 @@ internal class M2tsDataSource(private val upstream: DataSource, private val fact
         fun inspect(source:DataSource,spec:DataSpec):M2tsPackets.Layout {
             layouts[spec.uri]?.let { return it }
             if (!candidate(spec.uri)) return M2tsPackets.Layout(false)
-            val header=ByteArray(192*32)
+            val header=ByteArray(192*128)
             var size=0
             try {
                 source.open(spec.buildUpon().setPosition(0).setLength(C.LENGTH_UNSET.toLong()).build())
@@ -26,6 +26,7 @@ internal class M2tsDataSource(private val upstream: DataSource, private val fact
             return M2tsPackets.inspect(header,size).also { layouts[spec.uri]=it }
         }
     }
+    private var reusableReader: M2tsPackets.Reader? = null
     private var reader:M2tsPackets.Reader?=null
     private var remaining=C.LENGTH_UNSET.toLong()
     override fun open(dataSpec:DataSpec):Long {
@@ -36,7 +37,11 @@ internal class M2tsDataSource(private val upstream: DataSource, private val fact
         val length=upstream.open(raw)
         val available=if(length==C.LENGTH_UNSET.toLong())C.LENGTH_UNSET.toLong() else (M2tsPackets.virtualLength(length)-offset).coerceAtLeast(0)
         remaining=if(dataSpec.length==C.LENGTH_UNSET.toLong())available else if(available<0)dataSpec.length else minOf(available,dataSpec.length)
-        reader=M2tsPackets.Reader({b,o,n->upstream.read(b,o,n)},offset)
+        val active = reusableReader ?: M2tsPackets.Reader({ b, o, n -> upstream.read(b, o, n) }, offset).also {
+            reusableReader = it
+        }
+        active.reset(offset)
+        reader = active
         return remaining
     }
     override fun read(buffer:ByteArray,offset:Int,length:Int):Int {

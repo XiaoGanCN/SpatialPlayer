@@ -25,10 +25,13 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -61,9 +64,11 @@ fun LiquidSlider(
     val feedbackView = androidx.compose.ui.platform.LocalView.current
     fun update(newValue: Float) {
         val span = valueRange.endInclusive - valueRange.start
-        val previousStep = ((value() - valueRange.start) / span * 100).fastRoundToInt()
-        val nextStep = ((newValue - valueRange.start) / span * 100).fastRoundToInt()
-        if (nextStep != previousStep) org.spatialplayer.ui.Haptics.tick(feedbackView)
+        if (span > 0f) {
+            val previousStep = ((value() - valueRange.start) / span * 100).fastRoundToInt()
+            val nextStep = ((newValue - valueRange.start) / span * 100).fastRoundToInt()
+            if (nextStep != previousStep) org.spatialplayer.ui.Haptics.tick(feedbackView)
+        }
         onValueChange(newValue)
     }
     val light = org.spatialplayer.ui.backdrop.LocalGlassAngle.current
@@ -88,28 +93,32 @@ fun LiquidSlider(
         val thumbHitRadius=with(androidx.compose.ui.platform.LocalDensity.current) {30.dp.toPx()}
         val liveWidth by rememberUpdatedState(trackWidth)
         val liveRange by rememberUpdatedState(valueRange)
+        val liveValue by rememberUpdatedState(value)
+        val liveHitRadius by rememberUpdatedState(thumbHitRadius)
+        val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
+        val liveIsLtr by rememberUpdatedState(isLtr)
         val change by rememberUpdatedState<(Float)->Unit> { update(it) }
         var dragValue by remember { mutableFloatStateOf(value()) }
 
-        val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
         val animationScope = rememberCoroutineScope()
         var didDrag by remember { mutableStateOf(false) }
         val dampedDragAnimation = remember(animationScope,valueRange,visibilityThreshold) {
             DampedDragAnimation(
                 animationScope = animationScope,
-                initialValue = value(),
+                initialValue = liveValue(),
                 valueRange = valueRange,
                 visibilityThreshold = visibilityThreshold,
                 initialScale = 1f,
                 pressedScale = 1.5f,
                 onDragStarted = { position ->
-                    dragValue=value();didDrag=false
+                    dragValue=liveValue();didDrag=false
                     val fraction=(position.x/liveWidth.coerceAtLeast(1)).coerceIn(0f,1f)
                     val range=liveRange
-                    val thumbX=(value()-range.start)/(range.endInclusive-range.start)*liveWidth
+                    val span=(range.endInclusive-range.start).takeIf { it > 0f } ?: 1f
+                    val thumbX=(dragValue-range.start)/span*liveWidth
                     // Holding the thumb preserves its value; touching elsewhere grabs the track now.
-                    if(kotlin.math.abs(position.x-(if(isLtr)thumbX else liveWidth-thumbX))>thumbHitRadius) {
-                        dragValue=range.start+(range.endInclusive-range.start)*(if(isLtr)fraction else 1-fraction)
+                    if(kotlin.math.abs(position.x-(if(liveIsLtr)thumbX else liveWidth-thumbX))>liveHitRadius) {
+                        dragValue=range.start+span*(if(liveIsLtr)fraction else 1-fraction)
                         change(dragValue)
                     }
                 },
@@ -124,13 +133,13 @@ fun LiquidSlider(
                     }
                     val range=liveRange
                     val delta=(range.endInclusive-range.start)*(dragAmount.x/liveWidth.coerceAtLeast(1))
-                    dragValue=(if(isLtr)dragValue+delta else dragValue-delta).coerceIn(range)
+                    dragValue=(if(liveIsLtr)dragValue+delta else dragValue-delta).coerceIn(range)
                     change(dragValue)
                 }
             )
         }
         LaunchedEffect(dampedDragAnimation) {
-            snapshotFlow { value() }
+            snapshotFlow { liveValue() }
                 .collectLatest { value ->
                     if (dampedDragAnimation.targetValue != value) {
                         dampedDragAnimation.updateValue(value)
@@ -151,13 +160,18 @@ fun LiquidSlider(
             Box(
                 Modifier
                     .clip(Capsule())
-                    .background(accentColor)
                     .height(6f.dp)
-                    .layout { measurable, constraints ->
-                        val placeable = measurable.measure(constraints)
-                        val width = (constraints.maxWidth * dampedDragAnimation.progress).fastRoundToInt()
-                        layout(width, placeable.height) {
-                            placeable.place(0, 0)
+                    .fillMaxWidth()
+                    .drawBehind {
+                        val fillWidth = (size.width * dampedDragAnimation.progress).fastCoerceIn(0f, size.width)
+                        if (fillWidth > 0f) {
+                            val left = if (isLtr) 0f else size.width - fillWidth
+                            drawRoundRect(
+                                color = accentColor,
+                                topLeft = Offset(left, 0f),
+                                size = Size(fillWidth, size.height),
+                                cornerRadius = CornerRadius(size.height / 2f, size.height / 2f),
+                            )
                         }
                     }
             )

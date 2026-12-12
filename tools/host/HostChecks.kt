@@ -14,9 +14,12 @@ private fun verify(name: String, condition: Boolean) {
 
 // Small, valid EBML fixture: an edition with a named chapter starting at one second.
 private fun element(id: String, payload: ByteArray): ByteArray {
-    check(payload.size < 127)
-    return id.chunked(2).map { it.toInt(16).toByte() }.toByteArray() +
-        byteArrayOf((0x80 or payload.size).toByte()) + payload
+    val sizeBytes = when {
+        payload.size < 127 -> byteArrayOf((0x80 or payload.size).toByte())
+        payload.size < 16383 -> byteArrayOf((0x40 or (payload.size shr 8)).toByte(), (payload.size and 0xFF).toByte())
+        else -> error("fixture payload too large: ${payload.size}")
+    }
+    return id.chunked(2).map { it.toInt(16).toByte() }.toByteArray() + sizeBytes + payload
 }
 
 fun main() {
@@ -54,6 +57,36 @@ fun main() {
         file.writeBytes(fixture)
         verify("file and stream parser agree", MatroskaChapters.read(file) == chapters)
     } finally { file.delete() }
+
+    // Duplicate ChapLanguage/ChapString inside one ChapterDisplay must be skipped cleanly.
+    val multiDisplay = element(
+        "80",
+        element("85", "Part One".toByteArray()) +
+            element("85", "Duplicate".toByteArray()) +
+            element("437C", "eng".toByteArray()) +
+            element("437C", "jpn".toByteArray()),
+    )
+    val chapter1 = element("B6", start + multiDisplay)
+    val chapter2 = element(
+        "B6",
+        element("91", byteArrayOf(0x77, 0x35, 0x94.toByte(), 0)) +
+            element("80", element("85", "Part Two".toByteArray()) + element("437C", "eng".toByteArray())),
+    )
+    val trailingCluster = element("1F43B675", ByteArray(64) { 0x55 })
+    val multiFixture = element("18538067", element("1043A770", element("45B9", chapter1 + chapter2)) + trailingCluster)
+    var bytesConsumed = 0
+    val countingStream = object : ByteArrayInputStream(multiFixture) {
+        override fun read(): Int = super.read().also { if (it >= 0) bytesConsumed++ }
+        override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { if (it > 0) bytesConsumed += it }
+        override fun skip(n: Long): Long = super.skip(n).also { bytesConsumed += it.toInt() }
+    }
+    val multiChapters = MatroskaChapters.read(countingStream)
+    verify("duplicate ChapLanguage/ChapString preserves subsequent chapters",
+        multiChapters.size == 2 && multiChapters[0].title == "Part One" && multiChapters[0].language == "eng" &&
+            multiChapters[1].title == "Part Two" && multiChapters[1].startMs == 2000L)
+    verify("chapter parser stops after Chapters without scanning trailing clusters",
+        bytesConsumed < multiFixture.size - trailingCluster.size / 2)
+
     verify("invalid input is harmless", MatroskaChapters.read(ByteArrayInputStream(byteArrayOf(1, 2, 3))).isEmpty())
     verify("empty input is harmless", MatroskaChapters.read(ByteArrayInputStream(byteArrayOf())).isEmpty())
     val payload = ByteArray(188*17) { (it*17).toByte() }
@@ -68,12 +101,50 @@ fun main() {
         while(true) { val n=reader.read(chunk,0,chunk.size);if(n<0)break;result.write(chunk,0,n) }
         verify("M2TS strips timestamps with $fragment-byte upstream reads",result.toByteArray().contentEquals(payload))
     }
+    var reusableStream = ByteArrayInputStream(packets)
+    val reusableReader = M2tsPackets.Reader({ b, o, n -> reusableStream.read(b, o, n) })
     for (seek in listOf(0,1,187,188,189,1901,3195)) {
-        val stream=ByteArrayInputStream(packets).apply { skip(M2tsPackets.rawPosition(seek.toLong())) }
-        val reader=M2tsPackets.Reader({b,o,n->stream.read(b,o,n)},seek%188)
+        reusableStream = ByteArrayInputStream(packets).apply { skip(M2tsPackets.rawPosition(seek.toLong())) }
+        reusableReader.reset(seek % 188)
         val actual=ByteArray(payload.size-seek)
-        verify("M2TS seek $seek retains exact payload bytes",reader.read(actual,0,actual.size)==actual.size && actual.contentEquals(payload.copyOfRange(seek,payload.size)))
+        verify("M2TS seek $seek retains exact payload bytes",reusableReader.read(actual,0,actual.size)==actual.size && actual.contentEquals(payload.copyOfRange(seek,payload.size)))
     }
+    // Verify PMT section_length stops parsing before trailing stuffing bytes.
+    val pmtPackets = ByteArray(192 * 3)
+    for (i in 0 until 3) {
+        pmtPackets[4 + i * 192] = 0x47
+        pmtPackets[4 + i * 192 + 3] = 0x10 // payload present
+    }
+    // Packet 0 carries a minimal HDMV PMT with only primary HEVC (0x1011) inside section_length,
+    // followed by fake 0x1015 bytes placed after the CRC in stuffing space.
+    val p0 = 4
+    pmtPackets[p0 + 1] = 0x41 // PUSI=1
+    pmtPackets[p0 + 4] = 0x00 // pointer_field=0
+    val pmt = p0 + 5
+    pmtPackets[pmt] = 0x02 // table_id = PMT
+    // section_length = 9 (header after length) + 4 (HDMV desc) + 5 (1 ES entry) + 4 (CRC) = 22
+    pmtPackets[pmt + 1] = 0xB0.toByte()
+    pmtPackets[pmt + 2] = 22
+    pmtPackets[pmt + 10] = 0xF0.toByte()
+    pmtPackets[pmt + 11] = 4 // program_info_length = 4 ("HDMV")
+    pmtPackets[pmt + 12] = 'H'.code.toByte()
+    pmtPackets[pmt + 13] = 'D'.code.toByte()
+    pmtPackets[pmt + 14] = 'M'.code.toByte()
+    pmtPackets[pmt + 15] = 'V'.code.toByte()
+    // ES entry: HEVC (0x24) on PID 0x1011, es_info_length = 0
+    pmtPackets[pmt + 16] = 0x24
+    pmtPackets[pmt + 17] = 0xF0.toByte()
+    pmtPackets[pmt + 18] = 0x11
+    pmtPackets[pmt + 19] = 0xF0.toByte()
+    pmtPackets[pmt + 20] = 0x00
+    // Stuffing after CRC (pmt + 25): fake enhancement PID 0x1015 must be ignored!
+    pmtPackets[pmt + 25] = 0x24
+    pmtPackets[pmt + 26] = 0xF0.toByte()
+    pmtPackets[pmt + 27] = 0x15
+    pmtPackets[pmt + 28] = 0xF0.toByte()
+    pmtPackets[pmt + 29] = 0x00
+    val pmtLayout = M2tsPackets.inspect(pmtPackets, pmtPackets.size)
+    verify("M2TS inspect respects PMT section_length", pmtLayout.m2ts && pmtLayout.bluray && !pmtLayout.dualLayerHevc)
     verify("M2TS offsets stay 64-bit for an 80 GiB movie",M2tsPackets.virtualLength(192L*500_000_000)==188L*500_000_000 && M2tsPackets.rawPosition(188L*500_000_000)==192L*500_000_000)
     verify("M2TS virtual length",M2tsPackets.virtualLength(packets.size.toLong())==payload.size.toLong())
     verify("ordinary TS is not normalized",!M2tsPackets.inspect(ByteArray(192*3),192*3).m2ts)

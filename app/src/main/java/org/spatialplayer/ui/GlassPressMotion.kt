@@ -31,7 +31,14 @@ internal class GlassPressMotion(private val view:View) {
             }
             addUpdateListener {
                 progress=it.animatedValue as Float
-                val scale=1f+4f*view.resources.displayMetrics.density/view.height.coerceAtLeast(1)*progress
+                val density = view.resources.displayMetrics.density
+                // Keep uniform scaling around center, while capping horizontal growth on wide
+                // drawer/sheet rows so pressed controls never clip or overflow their container.
+                val maxDelta = minOf(
+                    4f * density / view.height.coerceAtLeast(1),
+                    12f * density / view.width.coerceAtLeast(1),
+                )
+                val scale = 1f + maxDelta * progress
                 view.scaleX=scale;view.scaleY=scale
                 GlassBackdrop.materialChanged(view)
             }

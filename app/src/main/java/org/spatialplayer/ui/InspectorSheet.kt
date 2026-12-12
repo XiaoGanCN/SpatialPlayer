@@ -103,7 +103,10 @@ class InspectorSheet @JvmOverloads constructor(
         visibility = View.GONE
     }
 
-    val isOpen: Boolean get() = dialog?.isShowing == true
+    private var isHiding = false
+    private var speedUpdater: ((Float) -> Unit)? = null
+
+    val isOpen: Boolean get() = dialog?.isShowing == true && !isHiding
 
     val shownPanel: Panel get() = currentPanel
 
@@ -111,6 +114,14 @@ class InspectorSheet @JvmOverloads constructor(
     fun setChoices(panel: Panel, list: List<Choice>) {
         choices = choices + (panel to list)
         if (loadingPanel || panel != currentPanel || contentContainer==null) return
+        if (panel == Panel.SPEED) {
+            val selectedSpeed = list.firstOrNull { it.selected }?.value?.toFloatOrNull()
+            if (renderedPanel == Panel.SPEED && selectedSpeed != null && speedUpdater != null) {
+                speedUpdater?.invoke(selectedSpeed)
+                renderedChoices = list
+                return
+            }
+        }
         val stable=renderedPanel==panel && renderedChoices.size==list.size &&
             renderedChoices.zip(list).all { (old,next) ->
                 old.copy(value=next.value,selected=next.selected,enabled=next.enabled,subtitle=next.subtitle)==next
@@ -132,50 +143,78 @@ class InspectorSheet @JvmOverloads constructor(
         try {callback?.onPanelShown(panel)}finally {loadingPanel=false}
         val existing = dialog
         if (existing != null && existing.isShowing) {
+            if (isHiding) {
+                isHiding = false
+                sheet?.animate()?.setListener(null)?.cancel()
+                sheet?.alpha = 1f
+            }
             render()
-            applyWindowFlags(existing)
             return
         }
+        isHiding = false
         buildDialog(reuse).also { d ->
             dialog = d
-            render()
+            render(reconfigureWindow = false)
             applyWindowFlags(d)
             if(!d.isShowing)GlassTheme.showSheet(d,sheet as GlassSheetLayout)
-            else GlassInstaller.apply(sheet!!)
         }
     }
 
     internal fun takeWindow():SheetWindow? {
         val window=dialog as? GlassSheetDialog ?: return null
         val pane=sheet as? GlassSheetLayout ?: return null
+        isHiding = false
         window.setOnDismissListener(null);window.setOnCancelListener(null)
         pane.animate().setListener(null).cancel()
-        dialog=null;sheet=null;titleView=null;contentContainer=null;scrollView=null
+        pane.alpha = 1f
+        clearDialogRefs()
         return SheetWindow(window,pane)
     }
+
+    private fun clearDialogRefs() {
+        dialog = null
+        sheet = null
+        titleView = null
+        contentContainer = null
+        scrollView = null
+        choiceUpdates.clear()
+        speedUpdater = null
+        isHiding = false
+    }
+
     /** Dismisses without animation, for lifecycle teardown. */
     fun dismissNow() {
-        dialog?.dismiss()
-        dialog = null
+        val d = dialog
+        sheet?.animate()?.setListener(null)?.cancel()
+        clearDialogRefs()
+        if (d != null && d.isShowing) {
+            runCatching { d.dismiss() }
+        }
     }
 
     fun hide() {
         val d = dialog ?: return
-        if (!d.isShowing) return
+        if (!d.isShowing || isHiding) return
         val sheetView = sheet
         if (sheetView == null) {
-            d.dismiss()
-            dialog = null
+            clearDialogRefs()
+            runCatching { d.dismiss() }
             callback?.onSheetClosed()
             return
         }
+        isHiding = true
         sheetView.animate()
+            .setListener(null)
             .alpha(0f)
             .setDuration(200L)
             .withEndAction {
-                d.dismiss()
-                dialog = null
-                callback?.onSheetClosed()
+                if (dialog === d && isHiding) {
+                    clearDialogRefs()
+                    if (d.isShowing && sheetView.isAttachedToWindow) {
+                        runCatching { d.dismiss() }
+                    }
+                    callback?.onSheetClosed()
+                }
             }
             .start()
     }
@@ -188,12 +227,14 @@ class InspectorSheet @JvmOverloads constructor(
         d.navigateBack=navigate
         val panel=reuse?.panel ?: GlassSheetLayout(context,context.getString(currentPanel.titleRes),::hide)
         panel.configureHeader(context.getString(currentPanel.titleRes),::hide,if(onNavigateBack!=null)navigate else null)
+        panel.alpha = 1f
         sheet = panel
         titleView = panel.title
         contentContainer = panel.content
         scrollView = panel.scroll
         if(reuse==null)GlassTheme.setSheetContent(d,panel)
         d.setOnCancelListener { callback?.onSheetClosed() }
+        d.setOnDismissListener { if (dialog === d) clearDialogRefs() }
         return d
     }
 
@@ -205,13 +246,14 @@ class InspectorSheet @JvmOverloads constructor(
 
     // ------------------------------------------------------------------ rendering
 
-    private fun render() {
+    private fun render(reconfigureWindow: Boolean = true) {
         val panel=sheet as? GlassSheetLayout ?: return
         val reset=resetScrollOnRender || renderedPanel!=currentPanel
         resetScrollOnRender=false
         try {panel.replaceContent(reset) {next ->contentContainer=next;renderContent()}} finally {
-            sheet?.let { GlassInstaller.apply(it) }
-            dialog?.takeIf { it.isShowing }?.let { applyWindowFlags(it) }
+            if (reconfigureWindow) {
+                dialog?.takeIf { it.isShowing }?.let { applyWindowFlags(it) }
+            }
         }
     }
 
@@ -220,6 +262,7 @@ class InspectorSheet @JvmOverloads constructor(
         val container = contentContainer ?: return
         container.removeAllViews()
         choiceUpdates.clear()
+        speedUpdater = null
         renderedPanel=currentPanel
         renderedChoices=choices[currentPanel].orEmpty()
 
@@ -353,6 +396,12 @@ class InspectorSheet @JvmOverloads constructor(
             container.addView(row)
         }
         markPreset()
+        speedUpdater = { value ->
+            speed = value
+            readout.text = String.format(java.util.Locale.US, "%.2f×", value)
+            slider.progress = kotlin.math.round((value - 0.25f) / 0.05f).toInt().coerceIn(0, slider.max)
+            markPreset()
+        }
         SliderReading.attach(readout, { speed }, 0.25f..3f, 0.05f,
             { String.format(java.util.Locale.US, "%.2f", it) }, 1f, ::apply)
     }
@@ -457,13 +506,13 @@ class InspectorSheet @JvmOverloads constructor(
         header.addView(reading)
         wrapper.addView(header)
 
-        val steps = (((range.endInclusive - range.start) / choice.stepSize).toInt())
+        val steps = kotlin.math.round((range.endInclusive - range.start) / choice.stepSize).toInt()
             .coerceAtLeast(1)
         val slider = GlassSlider(context).apply {
             progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
             thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
             max = steps
-            progress = (((current - range.start) / choice.stepSize).toInt()).coerceIn(0, steps)
+            progress = kotlin.math.round((current - range.start) / choice.stepSize).toInt().coerceIn(0, steps)
         }
 
         /**
@@ -474,7 +523,7 @@ class InspectorSheet @JvmOverloads constructor(
          */
         fun applyFromElsewhere(value: Float) {
             val snapped = snapToStep(value, range, steps, choice.stepSize)
-            slider.progress = ((snapped - range.start) / choice.stepSize).toInt().coerceIn(0, steps)
+            slider.progress = kotlin.math.round((snapped - range.start) / choice.stepSize).toInt().coerceIn(0, steps)
             reading.text = formatReading(snapped)
             callback?.onChoiceSelected(currentPanel, choice.copy(value = snapped.toString()))
         }
@@ -548,7 +597,7 @@ class InspectorSheet @JvmOverloads constructor(
         range: ClosedFloatingPointRange<Float>,
         steps: Int,
         stepSize: Float,
-    ): Float = range.start + ((value - range.start) / stepSize).toInt().coerceIn(0, steps) * stepSize
+    ): Float = range.start + kotlin.math.round((value - range.start) / stepSize).toInt().coerceIn(0, steps) * stepSize
 
     /**
      * Ids of what the content container is currently showing, for the debug panel probe.

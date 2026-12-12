@@ -238,21 +238,44 @@ class StereoUpmixProcessor(
 
         var sourceIndex = 0
         var destination = 0
+        val advanced = mode == UpmixMode.ADVANCED
+        val isFront = !advanced && mode == UpmixMode.FRONT
+        val isSurround = !advanced && mode == UpmixMode.SURROUND
+        val isWide = !advanced && mode == UpmixMode.WIDE
+        val lfeLevel = if (isFront) 0f else LFE_LINEAR * TRIM_LINEAR
+        val lfeUseLowPass = !advanced || matrix.subwooferLowPass
+        val g0L = matrix.gains[0].first
+        val g0R = matrix.gains[0].second
+        val g1L = matrix.gains[1].first
+        val g1R = matrix.gains[1].second
+        val g2L = matrix.gains[2].first
+        val g2R = matrix.gains[2].second
+        val g3L = matrix.gains[3].first
+        val g3R = matrix.gains[3].second
+        val g4L = matrix.gains[4].first
+        val g4R = matrix.gains[4].second
+        val g5L = matrix.gains[5].first
+        val g5R = matrix.gains[5].second
+        val lfeWeightL = if (advanced) g3L / 100f else 1f
+        val lfeWeightR = if (advanced) g3R / 100f else 1f
+        val rearDelayMask = delayMask
+        val rearDelaySamples = delaySamples
+        val leftRing = rearLeftRing
+        val rightRing = rearRightRing
+        val cGain = centreGain
+        val rGain = rearGain
+
         repeat(completeFrames) {
             val left = readSample(array, sourceIndex)
             val right = readSample(array, sourceIndex + 2)
-            // The manual matrix is a different kind of answer from the presets: every channel names
-            // its own source and nothing is inferred, so it is resolved in one place and the presets
-            // keep their own tuning below.
-            val advanced = mode == UpmixMode.ADVANCED
 
             // FRONT invents nothing, and a muted centre is silent: the gain arithmetic is skipped
             // rather than multiplied by zero so the modes read as distinct mappings instead of one
             // mapping with a volume knob.
             val centre = when {
-                advanced -> mix(matrix.gains[2], left, right, centreGain) * TRIM_NUM / TRIM_DEN
-                mode == UpmixMode.FRONT -> 0
-                else -> ((left + right).toLong() * centreGain / GAIN_SCALE).toInt() * TRIM_NUM / TRIM_DEN
+                advanced -> mix(g2L, g2R, left, right, cGain) * TRIM_NUM / TRIM_DEN
+                isFront -> 0
+                else -> ((left + right).toLong() * cGain / GAIN_SCALE).toInt() * TRIM_NUM / TRIM_DEN
             }
 
             val frontLeft: Int
@@ -263,36 +286,36 @@ class StereoUpmixProcessor(
             if (advanced) {
                 // Unity for the front pair, and the same trims the presets use for the others, so a
                 // manual matrix sounds like the presets rather than like six raw copies.
-                frontLeft = mix(matrix.gains[0], left, right, GAIN_SCALE)
-                frontRight = mix(matrix.gains[1], left, right, GAIN_SCALE)
-                rearLeft = mix(matrix.gains[4], left, right, rearGain) * TRIM_NUM / TRIM_DEN
-                rearRight = mix(matrix.gains[5], left, right, rearGain) * TRIM_NUM / TRIM_DEN
+                frontLeft = mix(g0L, g0R, left, right, GAIN_SCALE)
+                frontRight = mix(g1L, g1R, left, right, GAIN_SCALE)
+                rearLeft = mix(g4L, g4R, left, right, rGain) * TRIM_NUM / TRIM_DEN
+                rearRight = mix(g5L, g5R, left, right, rGain) * TRIM_NUM / TRIM_DEN
             } else {
                 // Media3's 5.1 order is the platform's CHANNEL_OUT_5POINT1 order: front left, front
                 // right, front centre, LFE, back left, back right, interleaved. The platform reads
                 // the six channels positionally, so the fronts are copied with no gain at all.
                 frontLeft = left
                 frontRight = right
-                when (mode) {
-                    UpmixMode.SURROUND -> {
-                        val rearSource = ((left - right).toLong() * rearGain / GAIN_SCALE).toInt()
-                        // Advance the delay line, then read the sample from REAR_DELAY_MS ago and
-                        // overwrite it.
-                        ringIndex = (ringIndex + 1) and delayMask
-                        val readIndex = (ringIndex - delaySamples) and delayMask
-                        rearLeft = rearLeftRing[readIndex]
-                        rearRight = rearRightRing[readIndex]
-                        rearLeftRing[readIndex] = rearSource
-                        rearRightRing[readIndex] = -rearSource
+                when {
+                    isSurround -> {
+                        val rearSource = ((left - right).toLong() * rGain / GAIN_SCALE).toInt()
+                        // Advance the delay line, read the sample from REAR_DELAY_MS ago, and write
+                        // the current sample into the new head slot.
+                        ringIndex = (ringIndex + 1) and rearDelayMask
+                        val readIndex = (ringIndex - rearDelaySamples) and rearDelayMask
+                        rearLeft = leftRing[readIndex]
+                        rearRight = rightRing[readIndex]
+                        leftRing[ringIndex] = rearSource
+                        rightRing[ringIndex] = -rearSource
                     }
 
-                    UpmixMode.WIDE -> {
+                    isWide -> {
                         // The left channel goes to the surround left, the right to the surround
                         // right, with no delay and no difference: the original image, wrapped
                         // around. Trimmed, because unlike the difference signal this adds to the
                         // fronts rather than filling a gap between them.
-                        rearLeft = ((left.toLong() * rearGain / GAIN_SCALE) * TRIM_NUM / TRIM_DEN).toInt()
-                        rearRight = ((right.toLong() * rearGain / GAIN_SCALE) * TRIM_NUM / TRIM_DEN).toInt()
+                        rearLeft = ((left.toLong() * rGain / GAIN_SCALE) * TRIM_NUM / TRIM_DEN).toInt()
+                        rearRight = ((right.toLong() * rGain / GAIN_SCALE) * TRIM_NUM / TRIM_DEN).toInt()
                     }
 
                     else -> {
@@ -303,27 +326,33 @@ class StereoUpmixProcessor(
                 }
             }
 
-            // Subwoofer feed: both channels through their own biquad, then summed. The filter always
-            // runs, so its state stays coherent whichever source is selected - it has a side effect
-            // and skipping it would leave stale history behind for the next configuration.
-            val filtered = processLowPass(left, right)
-            val lfeLevel = if (!advanced && mode == UpmixMode.FRONT) 0f else LFE_LINEAR * TRIM_LINEAR
-            // In the manual matrix the low-pass can be switched off, because there the user may be
-            // feeding the subwoofer a full-range source on purpose.
-            val lfeSignal = if (advanced && !matrix.subwooferLowPass) {
-                mix(matrix.gains[3], left, right, GAIN_SCALE).toFloat() / GAIN_SCALE
+            // Subwoofer feed: both channels through their own biquad, weighted on the way out.
+            // The filter runs whenever LFE is active (or low-pass is enabled) so its state stays coherent.
+            val lfeSample = if (lfeLevel == 0f) {
+                0
             } else {
-                filtered
+                val filtered = processLowPass(left, right, lfeWeightL, lfeWeightR)
+                // In the manual matrix the low-pass can be switched off, because there the user may be
+                // feeding the subwoofer a full-range source on purpose.
+                val lfeSignal = if (!lfeUseLowPass) {
+                    mix(g3L, g3R, left, right, GAIN_SCALE).toFloat()
+                } else {
+                    filtered
+                }
+                val lfe = lfeSignal * lfeLevel
+                when {
+                    lfe >= Short.MAX_VALUE -> Short.MAX_VALUE.toInt()
+                    lfe <= Short.MIN_VALUE -> Short.MIN_VALUE.toInt()
+                    else -> lfe.toInt()
+                }
             }
-            val lfe = lfeSignal * lfeLevel
-            val lfeSample = if (lfe >= Short.MAX_VALUE) Short.MAX_VALUE.toInt() else lfe.toInt()
 
-            destination = writeSample(out, destination, clamp(frontLeft))
-            destination = writeSample(out, destination, clamp(frontRight))
-            destination = writeSample(out, destination, clamp(centre))
-            destination = writeSample(out, destination, clamp(lfeSample))
-            destination = writeSample(out, destination, clamp(rearLeft))
-            destination = writeSample(out, destination, clamp(rearRight))
+            destination = writeSample(out, destination, frontLeft)
+            destination = writeSample(out, destination, frontRight)
+            destination = writeSample(out, destination, centre)
+            destination = writeSample(out, destination, lfeSample)
+            destination = writeSample(out, destination, rearLeft)
+            destination = writeSample(out, destination, rearRight)
             sourceIndex += INPUT_FRAME_BYTES
         }
 
@@ -415,9 +444,9 @@ class StereoUpmixProcessor(
      * from -100 to 100. The 16-bit inputs are widened before scaling, and the two contributions are
      * summed in full precision so a pair like (+100, -100) stays exact.
      */
-    private fun mix(weights: Pair<Int, Int>, left: Int, right: Int, channelGain: Int): Int {
-        val fromLeft = left.toLong() * weights.first
-        val fromRight = right.toLong() * weights.second
+    private fun mix(leftWeight: Int, rightWeight: Int, left: Int, right: Int, channelGain: Int): Int {
+        val fromLeft = left.toLong() * leftWeight
+        val fromRight = right.toLong() * rightWeight
         return (((fromLeft + fromRight) / 100L) * channelGain / GAIN_SCALE).toInt()
     }
 
@@ -458,7 +487,7 @@ class StereoUpmixProcessor(
      * Transposed direct form II, which needs one state variable per channel instead of two and does
      * not push the coefficient quantisation noise of direct form I's delay line into the audio.
      */
-    private fun processLowPass(left: Int, right: Int): Float {
+    private fun processLowPass(left: Int, right: Int, leftWeight: Float, rightWeight: Float): Float {
         val c = lowPassCoefficients
         val leftOut = c[0] * left + lowPassLeft
         lowPassLeft = c[1] * left - c[3] * leftOut + lowPassLeftPrev
@@ -466,7 +495,7 @@ class StereoUpmixProcessor(
         val rightOut = c[0] * right + lowPassRight
         lowPassRight = c[1] * right - c[3] * rightOut + lowPassRightPrev
         lowPassRightPrev = c[2] * right - c[4] * rightOut
-        return leftOut + rightOut
+        return leftOut * leftWeight + rightOut * rightWeight
     }
 
     /** Little-endian 16-bit read; explicit so the loop never depends on the buffer's byte order. */

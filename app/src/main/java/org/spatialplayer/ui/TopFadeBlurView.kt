@@ -43,9 +43,15 @@ class TopFadeBlurView @JvmOverloads constructor(context: Context, attrs: Attribu
     """) }
     private val additive = android.graphics.Paint().apply { blendMode = android.graphics.BlendMode.PLUS }
     private var sizeKey = 0L
+    private val bgDeep by lazy { androidx.core.content.ContextCompat.getColor(context, org.spatialplayer.R.color.bg_deep) }
+    private val backdropLoc = IntArray(2)
+    private val selfLoc = IntArray(2)
+    private var attachedVto: ViewTreeObserver? = null
     // Observe frames already scheduled by source changes; do not schedule an idle polling loop.
     private val redraw = ViewTreeObserver.OnPreDrawListener {
-        sourceView?.let { if (it.isLayoutRequested || capture.foregroundDirty(it)) invalidateContent() }
+        if (!contentDirty) {
+            sourceView?.let { if (it.isLayoutRequested || capture.foregroundDirty(it)) invalidateContent() }
+        }
         true
     }
     private val scroll = ViewTreeObserver.OnScrollChangedListener { invalidateContent() }
@@ -54,19 +60,30 @@ class TopFadeBlurView @JvmOverloads constructor(context: Context, attrs: Attribu
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO; isClickable = false }
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        rootView.viewTreeObserver.addOnScrollChangedListener(scroll)
-        rootView.viewTreeObserver.addOnPreDrawListener(redraw)
+        val vto = rootView.viewTreeObserver
+        attachedVto = vto
+        vto.addOnScrollChangedListener(scroll)
+        vto.addOnPreDrawListener(redraw)
         GlassBackdrop.watch(this)
     }
     override fun onDetachedFromWindow() {
         GlassBackdrop.unwatch(this)
-        if (rootView.viewTreeObserver.isAlive) {
-            rootView.viewTreeObserver.removeOnScrollChangedListener(scroll)
-            rootView.viewTreeObserver.removeOnPreDrawListener(redraw)
+        val vto = attachedVto?.takeIf { it.isAlive } ?: rootView.viewTreeObserver.takeIf { it.isAlive }
+        if (vto != null) {
+            vto.removeOnScrollChangedListener(scroll)
+            vto.removeOnPreDrawListener(redraw)
         }
+        attachedVto = null
         source.discardDisplayList();foreground.discardDisplayList(); levels.forEach { it.discardDisplayList() }
         sizeKey=0L;contentDirty=true
         super.onDetachedFromWindow()
+    }
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE) {
+            contentDirty = true
+            invalidate()
+        }
     }
     override fun onDraw(canvas: Canvas) {
         val backdrop = sourceView ?: return
@@ -76,32 +93,43 @@ class TopFadeBlurView @JvmOverloads constructor(context: Context, attrs: Attribu
         val margin=ceil(72f*resources.displayMetrics.density*scale).toInt()
         val recW=w+margin*2;val recH=h+margin*2
         val key = (w.toLong() shl 32) or h.toLong()
-        if (key != sizeKey) {
+        var sizeChanged = false
+        val levelsLost = levels.any { !it.hasDisplayList() }
+        if (key != sizeKey || levelsLost) {
+            val resized = key != sizeKey
+            sizeChanged = true
             sizeKey = key
-            contentDirty=true
-            source.setPosition(0,0,recW,recH)
-            foreground.setPosition(0,0,recW,recH)
+            contentDirty = true
+            if (resized) {
+                source.setPosition(0,0,recW,recH)
+                foreground.setPosition(0,0,recW,recH)
+            }
             levels.forEachIndexed { i, node ->
-                node.setPosition(-margin,-margin,w+margin,h+margin)
-                node.setUseCompositingLayer(true, additive)
-                val mask = masks[i]
-                mask.setFloatUniform("contentOnly",if(contentOnly)1f else 0f)
-                mask.setFloatUniform("solidHeight",solidHeightPx*scale);mask.setFloatUniform("height", h.toFloat()); mask.setFloatUniform("margin",margin.toFloat()); mask.setFloatUniform("level", i.toFloat())
-                val opacity = RenderEffect.createRuntimeShaderEffect(mask, "image")
-                val radius = 24f * resources.displayMetrics.density * scale * i / 3f
-                node.setRenderEffect(if (i == 0) opacity else RenderEffect.createChainEffect(opacity,
-                    RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP)))
-                // These commands only reference a stable live source node. Re-recording all four
-                // effect display lists for every video frame needlessly dirties the effect graph.
-                val content=node.beginRecording(recW,recH)
-                try {content.drawRenderNode(source)}finally {node.endRecording()}
+                if (resized) {
+                    node.setPosition(-margin,-margin,w+margin,h+margin)
+                    node.setUseCompositingLayer(true, additive)
+                    val mask = masks[i]
+                    mask.setFloatUniform("contentOnly",if(contentOnly)1f else 0f)
+                    mask.setFloatUniform("solidHeight",solidHeightPx*scale);mask.setFloatUniform("height", h.toFloat()); mask.setFloatUniform("margin",margin.toFloat()); mask.setFloatUniform("level", i.toFloat())
+                    val opacity = RenderEffect.createRuntimeShaderEffect(mask, "image")
+                    val radius = 24f * resources.displayMetrics.density * scale * i / 3f
+                    node.setRenderEffect(if (i == 0) opacity else RenderEffect.createChainEffect(opacity,
+                        RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP)))
+                }
+                // Re-record level display lists after size change or window stop/return when
+                // RenderThread discarded display lists.
+                if (resized || !node.hasDisplayList()) {
+                    val content=node.beginRecording(recW,recH)
+                    try {content.drawRenderNode(source)}finally {node.endRecording()}
+                }
             }
         }
-        val a = IntArray(2); val b = IntArray(2)
-        backdrop.getLocationOnScreen(a); getLocationOnScreen(b)
-        val x=a[0]-b[0];val y=a[1]-b[1]
+        backdrop.getLocationOnScreen(backdropLoc); getLocationOnScreen(selfLoc)
+        val x=backdropLoc[0]-selfLoc[0];val y=backdropLoc[1]-selfLoc[1]
+        var foregroundUpdated = false
         if(contentDirty || x!=contentX || y!=contentY || !foreground.hasDisplayList()) {
             contentX=x;contentY=y;contentDirty=false
+            foregroundUpdated = true
             val content=foreground.beginRecording(recW,recH)
             try {
                 content.translate(margin.toFloat(),margin.toFloat());content.scale(scale,scale)
@@ -109,18 +137,25 @@ class TopFadeBlurView @JvmOverloads constructor(context: Context, attrs: Attribu
                 GlassBackdrop.snapshot {capture.draw(content,backdrop,this,includeGlass=true)}
             }finally {foreground.endRecording()}
         }
-        val recording = source.beginRecording(recW,recH)
-        try {
-            if(!contentOnly)recording.drawColor(androidx.core.content.ContextCompat.getColor(context,org.spatialplayer.R.color.bg_deep))
-            val base=recording.save()
-            recording.translate(margin.toFloat(),margin.toFloat())
-            recording.scale(scale, scale)
-            // Transparent header padding still needs the physical scene beneath the sheet.
-            // Filling it with bg_deep made a dark strip that did not join the shell's blur.
-            if(!contentOnly)GlassBackdrop.draw(recording,this)
-            recording.restoreToCount(base)
-            recording.drawRenderNode(foreground)
-        } finally { source.endRecording() }
+        val needSourceRecord = if (contentOnly) {
+            foregroundUpdated || sizeChanged || !source.hasDisplayList()
+        } else {
+            foregroundUpdated || sizeChanged || !source.hasDisplayList() || GlassBackdrop.videoReady(this)
+        }
+        if (needSourceRecord) {
+            val recording = source.beginRecording(recW,recH)
+            try {
+                if(!contentOnly)recording.drawColor(bgDeep)
+                val base=recording.save()
+                recording.translate(margin.toFloat(),margin.toFloat())
+                recording.scale(scale, scale)
+                // Transparent header padding still needs the physical scene beneath the sheet.
+                // Filling it with bg_deep made a dark strip that did not join the shell's blur.
+                if(!contentOnly)GlassBackdrop.draw(recording,this)
+                recording.restoreToCount(base)
+                recording.drawRenderNode(foreground)
+            } finally { source.endRecording() }
+        }
         val save = canvas.save(); canvas.clipRect(0,0,width,height);canvas.scale(1f/scale, 1f/scale)
         val blend = canvas.saveLayer(0f,0f,w.toFloat(),h.toFloat(),null)
         for (node in levels)canvas.drawRenderNode(node)

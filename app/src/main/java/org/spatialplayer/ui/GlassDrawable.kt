@@ -22,18 +22,19 @@ class GlassDrawable(private val owner:View,material:GlassStyle=GlassStyle()):Dra
     private val pressed=mutableStateOf(false)
     private val touch=mutableStateOf(Offset.Zero)
     private val motion=GlassPressMotion(owner)
-    private val renderer=NativeBackdropRenderer(owner) {backdrop->BackdropSurface(backdrop,materialState.value,pressed.value,owner.resources.displayMetrics.density,touch.value,owner.isClickable)}
+    private val renderer=NativeBackdropRenderer(owner) {backdrop->BackdropSurface(backdrop,materialState.value,pressed.value,owner.resources.displayMetrics.density,{touch.value},owner.isClickable)}
     internal var renderedFrames=0L;private set
     internal var fallbackFrames=0L;private set
     var radiusPx=material.cornerRadiusPx
     var style:GlassStyle=material
         set(value){if(field==value)return;field=value;materialState.value=value;radiusPx=value.cornerRadiusPx;GlassBackdrop.materialChanged(owner);invalidateSelf()}
-    fun setTouchPoint(x:Float,y:Float){touch.value=Offset(x,y)}
+    fun setTouchPoint(x:Float,y:Float){if(owner.isClickable)touch.value=Offset(x,y)}
     override fun isStateful()=true
     override fun onStateChange(state:IntArray):Boolean {
-        val changed=pressed.value!=state.contains(android.R.attr.state_pressed)
-        pressed.value=state.contains(android.R.attr.state_pressed)
-        if(changed && owner.isClickable)motion.setPressed(pressed.value)
+        val isPressed = state.contains(android.R.attr.state_pressed)
+        val changed = pressed.value != isPressed
+        pressed.value = isPressed
+        if(changed && owner.isClickable)motion.setPressed(isPressed)
         return changed
     }
     override fun onBoundsChange(bounds:android.graphics.Rect){rect.set(bounds);path.rewind()}
@@ -56,7 +57,7 @@ class GlassDrawable(private val owner:View,material:GlassStyle=GlassStyle()):Dra
         }
         canvas.drawPath(path,fallbackPaint);canvas.drawPath(path,rimPaint)
     }
-    fun release()=renderer.detach()
+    fun release()=renderer.release()
     override fun setAlpha(alpha:Int){fallbackPaint.alpha=alpha;invalidateSelf()}
     override fun setColorFilter(filter:android.graphics.ColorFilter?){fallbackPaint.colorFilter=filter;invalidateSelf()}
     @Deprecated("Deprecated in Drawable")override fun getOpacity()=android.graphics.PixelFormat.TRANSLUCENT

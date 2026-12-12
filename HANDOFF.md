@@ -212,10 +212,10 @@ $ADB install -r -d app/build/outputs/apk/debug/app-debug.apk
 Original movie (73 GB; never copy/upload the whole file):
 `/Volumes/Storage/Medias/Spider-Man.Across.the.Spider-Verse.2023.UHD.Blu-ray.Remux.DV.HDR.HEVC.TrueHD.Atmos.7.1-CiNEPHiLES.mkv`
 
-- Stream-copy test cut: `smoke/media/spiderverse_dv7_truehd_30s.mkv`, on device at
-  `/sdcard/Movies/SpatialPlayerTest/`. It retains DV7, 4K HEVC, TrueHD 7.1, AC3 5.1 and subtitle streams.
-- Other device fixtures include `grid_720p.mp4`, `ac3_51_720p.mkv`, `truehd_51_720p.mkv`,
-  `stereo_48k.mp4`, `multi_eng_subs.mkv` and `chapters_720p.mkv` in that same folder.
+- Stream-copy test cuts archived at `/Volumes/Storage/Archive/Spatial Player test media` (pushed to
+  `/sdcard/Movies/SpatialPlayerTest/` as needed), including `spiderverse_dv7_truehd_30s.mkv` (DV7,
+  4K HEVC, TrueHD 7.1, AC3 5.1, subtitle streams), `earth2_original_12s.m2ts`, `hdr10_hevc_720p.mkv`,
+  `multi_stream_test.mkv`, `glass_60fps.mp4`, and `gesture_80s.mp4`.
 - Host checks: `python3 tools/verify-host.py` (cached Kotlin compiler, JDK 21; Gradle unit tests have no sources).
 - Real UI/native HDR checks: `python3 tools/verify-redesign.py`; artifacts in `smoke/out/redesign/`.
 - New controls / picker / live scrub / gesture HUD / switch / GPU blur: `python3 tools/verify-controls.py`.
@@ -245,37 +245,25 @@ Original movie (73 GB; never copy/upload the whole file):
 
 ## Current verification / remaining work
 
-- Debug/release builds and debug lint pass with production Backdrop; **36 host checks pass**.
-- **22 release UI checks pass** (stationary physical lens sampling, fixed-time seeking across
-  durations, warmed pages, rapid replacement, subtitle paging and native-surround live toggles).
-- **20 drawer checks pass**, including real GPU cache freshness inside a glass container, idle
-  settling, retained option/matrix controls, centered presses and full numeric field/actions above
-  the keyboard in portrait/landscape. A device recording confirms whole-shell popup motion.
-  Astra's rapid-replacement and pagination scroll findings are fixed and reviewed.
-- **33 glass experiment checks** pass, including
-  progressive blur contrast, 150% / typed sensitivity, Stereo stage, new library interaction, stable
-  collections, repeated music → video preview recovery, glass holds and menu navigation.
-  Stationary descendant updates refresh the fade; idle fades do not poll. Optics sliders expose
-  named accessibility ranges/actions.
-- **25 production Backdrop checks pass**, including switch track ends, exact fractional drags across
-  live rotation, slow sub-step accumulation, safe clipped drawers, ambient updates with hidden chrome,
-  no list/hide haptics and a stable top strip across six source flips. Astra reviewed the migration;
-  its switch hit-area and stale slider-width findings are fixed and checked on-device.
-- Existing controls suite: **21 checks pass**, including the real file/folder pickers, live seeking,
-  volume / brightness feedback, haptics and GPU Gaussian blur. Folder picker tests now verify the
-  foreground activity (background broadcasts alone can misleadingly report hidden app geometry).
-- **39 HDR/UI checks** and **7 held presses + software-canvas regression** pass. The timed film
-  sample used hardware HEVC with **0 dropped**, native PQ video and a separate SDR UI.
-- Existing M2TS probe: hardware 4K PQ + FFmpeg DTS-HD 5.1, 205 frames / 0 dropped / 0 underruns.
-  `tools/verify-bluray.py` covers ordinary TS and M2TS seeking; extractor / decoder code is unchanged.
-- Optional logo direction: `design/logo-c.svg` simplifies the spatial orbit and increases small-size
-  contrast. Proposal only; the installed launcher icon remains unchanged.
-- The reference phone reports a 120Hz window vote and 120Hz display refresh. This does not
-  guarantee 120 rendered UI fps. Moving fixtures exercise preview updates; native video FPS and
-  UI animation cadence remain independent.
-- Same-device subtitle scrolling comparison against `8a95341`: missed frames **58% → 38%**,
-  p95 **57 → 42 ms**, with hardware HEVC and zero video drops. Initial subtitle batches now have
-  eight tracks. Menu timing varies with temperature, sensor motion and scroll distance; occasional
-  hitches remain. Artifacts: `smoke/out/release-020/`. Do not promise uninterrupted 120 rendered fps.
-- Physical HDR color accuracy / full original movies and physical tilt remain manual checks.
-- HDMV PGS subtitle extraction, Sony recentering and the lock-screen test limitation remain open.
+- Debug/release builds and debug lint pass with production Backdrop (v0.3.0); **39 host checks pass**
+  (added regressions for duplicate Matroska `ChapLanguage`/`ChapString`, early-stop chapter parsing,
+  reusable M2TS `Reader.reset()`, and PMT `section_length` bounds).
+- v0.3.0 fixes & features verified on-device (`XQ-DQ72`):
+  - Glass/backdrop performance: off-thread `PixelCopy` + `sameAs` + edge sampling (512px ceiling),
+    56dp `NativeBackdropRenderer` outset, skipped irrelevant `contentDirty` / `contentOnly` fade
+    invalidations, `TopFadeBlurView` display-list recovery on window return, region-scoped scroll
+    refresh (`buttonRefresh` over `RecyclerView`), draw-phase `LiquidSlider` fill, and leak fixes
+    (`LightSourceController`, `PlayerActivity`, `GlassBackdrop`, `NativeBackdropRenderer`, sheets).
+  - Playback & audio: `PlayerView` rebind after internal engine rebuilds, `playWhenReady` + speed
+    preservation, exact audio track override persistence, `StereoUpmixProcessor` 12 ms delay & LFE
+    fixes, real-time `AudioPreGainProcessor` (-12 to +18 dB with soft limiter), automatic spatial
+    routing by head-tracking output (`AudioDeviceCallback` + manual override), unified system
+    brightness (`WRITE_SETTINGS`), HDR mapping inspection + SPS VUI color recovery, Liquid Glass
+    8-segment `AppleBufferingView` (500 ms delay), fixed pinch-to-zoom on `exo_content_frame`,
+    unclipped press scaling inside `LiquidGlassView`, slimmer Settings chips PoC, and new Liquid
+    Glass launcher icon (`design/logo-v3.svg` + `ic_logo_*`).
+- `verify-glass-touch.py` (**7 held presses + software-canvas regression**) and `verify-drawers.py`
+  (**20 drawer checks**) pass on v0.3.0; manual user verification confirmed all fixes except full
+  device-side HDR peak brightness scaling (out of scope for this release).
+- HDMV PGS subtitle extraction, Sony recentering, device-level HDR peak brightness behavior, and
+  the lock-screen test limitation remain open.

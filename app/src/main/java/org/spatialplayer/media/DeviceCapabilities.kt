@@ -139,6 +139,45 @@ object DeviceCapabilities {
         else -> "level-$level"
     }
 
+    /**
+     * Automatic spatial policy: off on built-in speaker and Bluetooth/wired outputs without head
+     * tracking; on when a head-tracking-capable spatial device is connected.
+     */
+    fun shouldAutoEnableSpatial(context: Context): Boolean {
+        val device = currentOutputDevice(context) ?: return false
+        if (device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+            device.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        ) {
+            return false
+        }
+        val spatial = spatialSnapshot(context)
+        return spatial.available && spatial.enabled && spatial.headTrackerAvailable && spatial.outputCanSpatialize
+    }
+
+    fun spatialRouteSummary(context: Context): String {
+        val device = currentOutputDevice(context)
+        val name = device?.productName?.toString()?.takeIf { it.isNotBlank() }
+            ?: device?.let { deviceTypeLabel(it.type) }
+            ?: "Unknown output"
+        if (device == null ||
+            device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+            device.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        ) {
+            return "Off · built-in speaker"
+        }
+        val spatial = spatialSnapshot(context)
+        return when {
+            spatial.available && spatial.enabled && spatial.headTrackerAvailable && spatial.outputCanSpatialize ->
+                "On · $name (head tracking)"
+            !spatial.headTrackerAvailable ->
+                "Off · $name (no head tracking)"
+            !spatial.enabled ->
+                "Off · system spatializer disabled"
+            else ->
+                "Off · $name (not spatializable)"
+        }
+    }
+
     /** Best guess at the device audio is currently routed to. */
     fun currentOutputDevice(context: Context): AudioDeviceInfo? {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
@@ -193,6 +232,10 @@ object DeviceCapabilities {
         val widthPx: Int,
         val heightPx: Int,
         val densityDpi: Int,
+        /** API 34+ live HDR/SDR brightness headroom ratio (1.0 = no HDR brightness boost). */
+        val hdrSdrRatioAvailable: Boolean = false,
+        val hdrSdrRatio: Float = 1f,
+        val isHdr: Boolean = false,
     ) {
         val hasHdr10: Boolean get() = supportedHdrTypes.any { it.equals("HDR10", true) }
         val hasHlg: Boolean get() = supportedHdrTypes.any { it.contains("HLG", true) }
@@ -226,6 +269,13 @@ object DeviceCapabilities {
         val heightPx = activeMode?.physicalHeight ?: 0
 
         val peak = display?.supportedModes?.maxOfOrNull { it.refreshRate } ?: 0f
+        val hdrSdrAvailable = runCatching { display?.isHdrSdrRatioAvailable == true }.getOrDefault(false)
+        val hdrSdrRatio = if (hdrSdrAvailable) {
+            runCatching { display?.hdrSdrRatio ?: 1f }.getOrDefault(1f)
+        } else {
+            1f
+        }
+        val isHdr = runCatching { display?.isHdr == true }.getOrDefault(types.isNotEmpty())
 
         return HdrSnapshot(
             supportedHdrTypes = types,
@@ -239,6 +289,9 @@ object DeviceCapabilities {
             widthPx = widthPx,
             heightPx = heightPx,
             densityDpi = context.resources.configuration.densityDpi,
+            hdrSdrRatioAvailable = hdrSdrAvailable,
+            hdrSdrRatio = hdrSdrRatio,
+            isHdr = isHdr,
         )
     }
 

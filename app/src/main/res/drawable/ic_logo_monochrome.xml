@@ -1,31 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Monochrome layer for Android 13+ themed icons: the mark without the
-     background gradient, so the launcher can tint it. -->
+<!-- Monochrome layer for Android 13+ themed icons: spatial arcs, glass lens ring,
+     and rounded play prism. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
 
+    <!-- Left spatial arc -->
     <path
-        android:pathData="M27,55 a26,26 0 1,0 52,0 a26,26 0 1,0 -52,0"
+        android:pathData="M34.31,71.73 A26.5,26.5 0 0,1 34.31,36.27"
         android:strokeColor="#000000"
-        android:strokeAlpha="0.45"
-        android:strokeWidth="2.4" />
-
-    <path
-        android:pathData="M33,55 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0"
-        android:strokeColor="#000000"
-        android:strokeAlpha="0.75"
-        android:strokeWidth="2.4" />
-
-    <path
-        android:pathData="M43.93,26.93 C48.95,25.31 54.31,25.06 59.45,26.21 C64.59,27.37 69.33,29.87 73.18,33.48 C77.02,37.08 79.83,41.65 81.31,46.71 C82.79,51.77 82.89,57.13 81.60,62.24"
-        android:strokeColor="#000000"
-        android:strokeWidth="5.6"
+        android:strokeAlpha="0.65"
+        android:strokeWidth="3.2"
         android:strokeLineCap="round" />
 
+    <!-- Right head-tracked lobe -->
     <path
-        android:pathData="M46,43.5 L67,55 L46,66.5 Z"
+        android:pathData="M70.31,33.12 A26.5,26.5 0 0,1 72.41,73.06"
+        android:strokeColor="#000000"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round" />
+
+    <!-- Central lens ring -->
+    <path
+        android:pathData="M34,54 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0"
+        android:strokeColor="#000000"
+        android:strokeAlpha="0.80"
+        android:strokeWidth="2.3" />
+
+    <!-- Rounded play prism -->
+    <path
+        android:pathData="M49.5,44.6 C48.0,43.7 46.7,44.5 46.7,46.3 L46.7,61.7 C46.7,63.5 48.0,64.3 49.5,63.4 L62.9,55.7 C64.4,54.9 64.4,53.1 62.9,52.3 Z"
         android:fillColor="#000000" />
 </vector>

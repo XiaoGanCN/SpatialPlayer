@@ -38,6 +38,7 @@ internal val LocalGlassAngle = staticCompositionLocalOf<() -> Float> { { 30f } }
  */
 internal class NativeBackdropRenderer(private val owner: View, private val content: @Composable (Backdrop) -> Unit) {
     companion object {
+        private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
         private val renderers = IdentityHashMap<View, MutableSet<NativeBackdropRenderer>>()
         internal var frames = 0L; private set
         internal var recordings=0L;private set
@@ -51,14 +52,31 @@ internal class NativeBackdropRenderer(private val owner: View, private val conte
                 if(parent===root && owner.width>0 && owner.height>0)items.toList().forEach {it.attach();it.draw(canvas)}
             }}finally {node.endRecording();node.discardDisplayList()}
         }
-        fun invalidate(view: View) { renderers[view]?.toList()?.forEach { it.refresh() } }
-        fun invalidatePosition(view:View) {renderers[view]?.toList()?.forEach {it.owner.invalidate()}}
-        fun invalidateMoved(view:View) {renderers[view]?.toList()?.forEach {it.checkPosition()}}
-        fun invalidateLight(view:View) {renderers[view]?.toList()?.forEach {it.refreshLight()}}
+        fun invalidate(view: View): Boolean {
+            val set = renderers[view] ?: return false
+            if (set.isEmpty()) return false
+            for (item in set) item.refresh()
+            return true
+        }
+        fun invalidatePosition(view: View): Boolean {
+            val set = renderers[view] ?: return false
+            if (set.isEmpty()) return false
+            for (item in set) item.owner.invalidate()
+            return true
+        }
+        fun invalidateMoved(view: View) {
+            val set = renderers[view] ?: return
+            for (item in set) item.checkPosition()
+        }
+        fun invalidateLight(view: View) {
+            val set = renderers[view] ?: return
+            for (item in set) item.refreshLight()
+        }
     }
     private var host: BridgeView? = null
     private var hostRoot: ViewGroup? = null
     private var forwardingTouch=false
+    private var released = false
     private var angle by mutableFloatStateOf(30f)
     private var drawing = false
     private val visibleBounds = android.graphics.Rect()
@@ -68,16 +86,49 @@ internal class NativeBackdropRenderer(private val owner: View, private val conte
     private var sourceDirty = true
     private var wasVisible = false
     private val sourcePosition = IntArray(2)
+    private val touchPosition = IntArray(2)
+    private val hostOrigin = IntArray(2)
+    private val singlePointerProps = arrayOf(MotionEvent.PointerProperties())
+    private val singlePointerCoords = arrayOf(MotionEvent.PointerCoords())
+    private val scaleOut = FloatArray(2)
     private var sourceX = Int.MIN_VALUE
     private var sourceY = Int.MIN_VALUE
     private var sourceScaleX=1f
     private var sourceScaleY=1f
-    private fun physicalScale():Pair<Float,Float> {
+    private fun visibleWithScale(): Boolean {
+        if (owner.windowVisibility != View.VISIBLE || !owner.isShown) return false
+        var sx = 1f
+        var sy = 1f
+        var view: View? = owner
+        while (view != null) {
+            if (view.alpha <= .001f) return false
+            sx *= view.scaleX
+            sy *= view.scaleY
+            view = view.parent as? View
+        }
+        scaleOut[0] = sx.coerceAtLeast(.01f)
+        scaleOut[1] = sy.coerceAtLeast(.01f)
+        return owner.getLocalVisibleRect(visibleBounds)
+    }
+    private fun computePhysicalScale() {
         var x=1f;var y=1f;var view:View?=owner
         while(view!=null) {x*=view.scaleX;y*=view.scaleY;view=view.parent as? View}
-        return x.coerceAtLeast(.01f) to y.coerceAtLeast(.01f)
+        scaleOut[0] = x.coerceAtLeast(.01f)
+        scaleOut[1] = y.coerceAtLeast(.01f)
     }
-    private val outset = (96 * owner.resources.displayMetrics.density).toInt()
+    private val attachRunnable = Runnable { attach() }
+    private val attachListener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) {
+            if (released) return
+            renderers.getOrPut(owner) { LinkedHashSet() }.add(this@NativeBackdropRenderer)
+            owner.removeCallbacks(attachRunnable)
+            owner.post(attachRunnable)
+        }
+        override fun onViewDetachedFromWindow(v: View) { detach() }
+    }
+    // 56dp covers 3-sigma of the max 10dp Gaussian blur plus 24dp lens refraction (~54dp)
+    // while cutting offscreen RenderNode area by ~45-55% compared to 96dp.
+    private val outset = (56 * owner.resources.displayMetrics.density).toInt()
     private val backdrop = object : Backdrop {
         override val isCoordinatesDependent = true
         override fun DrawScope.drawBackdrop(density: Density, coordinates: LayoutCoordinates?, layerBlock: (GraphicsLayerScope.() -> Unit)?) {
@@ -108,20 +159,14 @@ internal class NativeBackdropRenderer(private val owner: View, private val conte
         }
     }
     init {
-        owner.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) {
-                renderers.getOrPut(owner){LinkedHashSet()}.add(this@NativeBackdropRenderer)
-                owner.post { attach() }
-            }
-            override fun onViewDetachedFromWindow(v: View) { detach() }
-        })
+        owner.addOnAttachStateChangeListener(attachListener)
         if (owner.isAttachedToWindow) {
-            renderers.getOrPut(owner){LinkedHashSet()}.add(this)
-            owner.post { attach() }
+            renderers.getOrPut(owner) { LinkedHashSet() }.add(this)
+            owner.post(attachRunnable)
         }
     }
     private fun attach() {
-        if (host != null || !owner.isAttachedToWindow) return
+        if (released || host != null || !owner.isAttachedToWindow) return
         var ctx: Context = owner.context
         while (ctx is ContextWrapper && ctx !is Activity) ctx=ctx.baseContext
         val activity = ctx as? androidx.appcompat.app.AppCompatActivity ?: return
@@ -165,12 +210,11 @@ internal class NativeBackdropRenderer(private val owner: View, private val conte
         return owner.getLocalVisibleRect(visibleBounds)
     }
     private fun checkPosition() {
-        if(!visible()) {wasVisible=false;return}
+        if(!visibleWithScale()) {wasVisible=false;return}
         if(!wasVisible) {wasVisible=true;sourceDirty=true;refreshLight()}
         owner.getLocationOnScreen(sourcePosition)
-        val scale=physicalScale()
         if(sourceDirty || sourcePosition[0]!=sourceX || sourcePosition[1]!=sourceY ||
-            scale.first!=sourceScaleX || scale.second!=sourceScaleY)owner.invalidate()
+            scaleOut[0]!=sourceScaleX || scaleOut[1]!=sourceScaleY)owner.invalidate()
     }
     private fun refreshLight() {
         if(!visible())return
@@ -187,10 +231,10 @@ internal class NativeBackdropRenderer(private val owner: View, private val conte
             sourceNode.setPosition(-outset,-outset,owner.width+outset,owner.height+outset)
             sourceDirty=true
         }
-        val scale=physicalScale()
-        if(sourceDirty || sourceX!=sourcePosition[0] || sourceY!=sourcePosition[1] || scale.first!=sourceScaleX || scale.second!=sourceScaleY) {
+        computePhysicalScale()
+        if(sourceDirty || sourceX!=sourcePosition[0] || sourceY!=sourcePosition[1] || scaleOut[0]!=sourceScaleX || scaleOut[1]!=sourceScaleY) {
             sourceX=sourcePosition[0];sourceY=sourcePosition[1]
-            sourceScaleX=scale.first;sourceScaleY=scale.second
+            sourceScaleX=scaleOut[0];sourceScaleY=scaleOut[1]
             val sourceCanvas=sourceNode.beginRecording(owner.width+outset*2,owner.height+outset*2)
             try {
                 sourceCanvas.translate(outset.toFloat(),outset.toFloat())
@@ -236,9 +280,16 @@ internal class NativeBackdropRenderer(private val owner: View, private val conte
         // Drawing is local; only forwarded input needs a physical origin aligned to its owner.
         var x=view.left;var y=view.top
         if(forTouch) {
-            val position=IntArray(2);val origin=IntArray(2)
-            owner.getLocationOnScreen(position);hostRoot?.getLocationOnScreen(origin)
-            x=position[0]-origin[0];y=position[1]-origin[1]
+            owner.getLocationOnScreen(touchPosition)
+            val root = hostRoot
+            if (root != null) {
+                root.getLocationOnScreen(hostOrigin)
+                x = touchPosition[0] - hostOrigin[0]
+                y = touchPosition[1] - hostOrigin[1]
+            } else {
+                x = touchPosition[0]
+                y = touchPosition[1]
+            }
         }
         if(view.left!=x || view.top!=y || view.width!=width || view.height!=height) {
             view.layout(x,y,x+width,y+height)
@@ -249,18 +300,32 @@ internal class NativeBackdropRenderer(private val owner: View, private val conte
         layoutHost(view,forTouch=true)
         // Compose consumes both local and raw screen coordinates. Rebase both after a native
         // control projects a generous hit target onto its visual track, including dialog offsets.
-        val position=IntArray(2);owner.getLocationOnScreen(position)
-        val properties=Array(event.pointerCount) { index -> MotionEvent.PointerProperties().also {event.getPointerProperties(index,it)} }
-        val coordinates=Array(event.pointerCount) { index -> MotionEvent.PointerCoords().also {
-            event.getPointerCoords(index,it);it.x+=position[0];it.y+=position[1]
-        } }
-        val forwarded=MotionEvent.obtain(event.downTime,event.eventTime,event.action,event.pointerCount,properties,coordinates,
+        val count = event.pointerCount
+        val properties = if (count == 1) singlePointerProps else Array(count) { MotionEvent.PointerProperties() }
+        val coordinates = if (count == 1) singlePointerCoords else Array(count) { MotionEvent.PointerCoords() }
+        val ox = touchPosition[0].toFloat()
+        val oy = touchPosition[1].toFloat()
+        for (index in 0 until count) {
+            event.getPointerProperties(index, properties[index])
+            val coord = coordinates[index]
+            event.getPointerCoords(index, coord)
+            coord.x += ox
+            coord.y += oy
+        }
+        val forwarded=MotionEvent.obtain(event.downTime,event.eventTime,event.action,count,properties,coordinates,
             event.metaState,event.buttonState,event.xPrecision,event.yPrecision,event.deviceId,event.edgeFlags,event.source,event.flags)
-        forwarded.offsetLocation(-position[0].toFloat(),-position[1].toFloat())
+        forwarded.offsetLocation(-ox,-oy)
         forwardingTouch=true
         try { return view.dispatchTouchEvent(forwarded) } finally {forwardingTouch=false;forwarded.recycle()}
     }
+    fun release() {
+        released = true
+        owner.removeOnAttachStateChangeListener(attachListener)
+        detach()
+    }
     fun detach() {
+        owner.removeCallbacks(attachRunnable)
+        LightSourceController.unregister(owner)
         renderers[owner]?.let { it.remove(this);if(it.isEmpty())renderers.remove(owner) }
         val view=host ?: return
         host=null
@@ -271,6 +336,6 @@ internal class NativeBackdropRenderer(private val owner: View, private val conte
         view.disposeComposition()
         val root=hostRoot
         hostRoot=null
-        android.os.Handler(android.os.Looper.getMainLooper()).post { if(root!=null && view.parent===root)root.removeView(view) }
+        mainHandler.post { if(root!=null && view.parent===root)root.removeView(view) }
     }
 }

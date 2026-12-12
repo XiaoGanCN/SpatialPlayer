@@ -12,8 +12,8 @@ android {
         applicationId = "org.spatialplayer"
         minSdk = 34
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         ndk {
             // The FFmpeg decoder AAR ships all four; keep the two that matter for phones.

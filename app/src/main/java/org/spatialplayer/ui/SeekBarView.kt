@@ -135,19 +135,23 @@ class SeekBarView @JvmOverloads constructor(
         startProgressAnimation()
     }
 
+    private val linearInterpolator = android.view.animation.LinearInterpolator()
+    private val handleRect = RectF()
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+
     private fun startProgressAnimation() {
-        progressAnimator?.cancel()
-        val from = progress
-        val to = targetProgress
-        progressAnimator = ValueAnimator.ofFloat(from, to).apply {
+        val anim = progressAnimator ?: ValueAnimator().apply {
             duration = PROGRESS_ANIMATION_MS
-            interpolator = android.view.animation.LinearInterpolator()
+            interpolator = linearInterpolator
             addUpdateListener { animator ->
                 progress = animator.animatedValue as Float
                 invalidate()
             }
-            start()
+            progressAnimator = this
         }
+        anim.cancel()
+        anim.setFloatValues(progress, targetProgress)
+        anim.start()
     }
 
     /** Buffered position as a fraction of duration. */
@@ -210,12 +214,12 @@ class SeekBarView @JvmOverloads constructor(
         // Thumb: a plain white dot that grows on touch.
         val engagement = ((thumbScale-1f)/.25f).coerceIn(0f,1f)
         val radius = thumbRadiusPx+(scrubThumbRadiusPx-thumbRadiusPx)*engagement
-        val handle = RectF(playedX-radius*1.4f, centerY-radius, playedX+radius*1.4f, centerY+radius)
-        canvas.drawRoundRect(handle, radius, radius, thumbPaint)
+        handleRect.set(playedX-radius*1.4f, centerY-radius, playedX+radius*1.4f, centerY+radius)
+        canvas.drawRoundRect(handleRect, radius, radius, thumbPaint)
         if (engagement > .001f && canvas.isHardwareAccelerated && !GlassBackdrop.capturing) {
             val style = GlassStyle(cornerRadiusPx = radius, blurRadiusPx = 10f, tint = 0x30FFFFFF)
-            val fade = canvas.saveLayerAlpha(handle.left-2,handle.top-2,handle.right+2,handle.bottom+2,(engagement*255).toInt())
-            lens.draw(canvas,this,GlassOptics.parameters(this,style,engagement,playedX,centerY,handle),GlassOptics.margin(style)) { backdrop ->
+            val fade = canvas.saveLayerAlpha(handleRect.left-2,handleRect.top-2,handleRect.right+2,handleRect.bottom+2,(engagement*255).toInt())
+            lens.draw(canvas,this,GlassOptics.parameters(this,style,engagement,playedX,centerY,handleRect),GlassOptics.margin(style)) { backdrop ->
                 GlassBackdrop.draw(backdrop,this)
                 backdrop.drawRoundRect(trackRect,halfTrack,halfTrack,trackPaint)
                 if (bufferedX > left) backdrop.drawRoundRect(bufferedRect,halfTrack,halfTrack,bufferedPaint)
@@ -238,6 +242,7 @@ class SeekBarView @JvmOverloads constructor(
                 if (event.y < -touchSlopPx || event.y > height + touchSlopPx) return false
                 parent?.requestDisallowInterceptTouchEvent(true)
                 progressAnimator?.cancel()
+                activePointerId = event.getPointerId(0)
                 scrubbing = true
                 isPressed = true
                 hoverFraction = fractionFor(event.x, left, right)
@@ -248,9 +253,22 @@ class SeekBarView @JvmOverloads constructor(
                 return true
             }
 
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (!scrubbing) return false
+                val liftedIndex = event.actionIndex
+                if (event.getPointerId(liftedIndex) == activePointerId) {
+                    val nextIndex = if (liftedIndex == 0) 1 else 0
+                    if (nextIndex < event.pointerCount) {
+                        activePointerId = event.getPointerId(nextIndex)
+                    }
+                }
+                return true
+            }
+
             MotionEvent.ACTION_MOVE -> {
                 if (!scrubbing) return false
-                hoverFraction = fractionFor(event.x, left, right)
+                val idx = event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                hoverFraction = fractionFor(event.getX(idx), left, right)
                 listener?.onScrubMove(hoverFraction)
                 invalidate()
                 return true
@@ -258,8 +276,10 @@ class SeekBarView @JvmOverloads constructor(
 
             MotionEvent.ACTION_UP -> {
                 if (!scrubbing) return false
-                hoverFraction = fractionFor(event.x, left, right)
+                val idx = event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                hoverFraction = fractionFor(event.getX(idx), left, right)
                 scrubbing = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 isPressed = false
                 forceProgress(hoverFraction)
                 animateThumb(1f)
@@ -273,6 +293,7 @@ class SeekBarView @JvmOverloads constructor(
             MotionEvent.ACTION_CANCEL -> {
                 if (!scrubbing) return false
                 scrubbing = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 isPressed = false
                 animateThumb(1f)
                 listener?.onScrubCancel()
@@ -306,6 +327,7 @@ class SeekBarView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        LightSourceController.unregister(this)
         lens.release()
         thumbAnimator?.cancel()
         thumbAnimator = null
@@ -334,6 +356,7 @@ class SeekBarView @JvmOverloads constructor(
             else -> return super.performAccessibilityAction(action,arguments)
         }.coerceIn(0f,1f)
         listener?.onScrubStart();forceProgress(value);listener?.onScrubMove(value);listener?.onScrubStop(value)
+        sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SELECTED)
         return true
     }
 

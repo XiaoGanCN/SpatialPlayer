@@ -47,20 +47,30 @@ import org.spatialplayer.ui.SliderReading
 class SettingsActivity : AppCompatActivity() {
 
     private var probe: android.content.BroadcastReceiver? = null
+    private var activeDialog: android.app.Dialog? = null
     internal var activeSheet: View? = null
         private set
     private lateinit var settings: SettingsStore
     private val upmixHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val applyMatrix = Runnable { applyUpmixNow() }
+    private var upmixDirty = false
 
     override fun onDestroy() {
-        probe?.let { unregisterReceiver(it) }
+        upmixHandler.removeCallbacks(applyMatrix)
+        activeDialog?.let { if (it.isShowing) runCatching { it.dismiss() } }
+        activeDialog = null
+        activeSheet = null
+        probe?.let { runCatching { unregisterReceiver(it) } }
+        probe = null
         super.onDestroy()
     }
 
     override fun onStop() {
         upmixHandler.removeCallbacks(applyMatrix)
-        if (::settings.isInitialized) applyUpmixNow()
+        if (upmixDirty && ::settings.isInitialized) {
+            upmixDirty = false
+            applyUpmixNow()
+        }
         super.onStop()
     }
 
@@ -71,7 +81,14 @@ class SettingsActivity : AppCompatActivity() {
         settings = SettingsStore(this)
         probe = DebugProbes.registerSettings(this)
 
-        val scroll = ScrollView(this).apply { isFillViewport = true; overScrollMode = View.OVER_SCROLL_NEVER; tag = "settings_scroll" }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            tag = "settings_scroll"
+            setOnScrollChangeListener { _, _, _, _, _ ->
+                org.spatialplayer.ui.GlassBackdrop.invalidateRegion(this)
+            }
+        }
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(32))
@@ -102,10 +119,19 @@ class SettingsActivity : AppCompatActivity() {
         buildGestures(column)
         column.addView(infoRow("Playback diagnostics", "Device, decoder and output details").apply {
             setOnClickListener {
+                if (activeDialog?.isShowing == true) return@setOnClickListener
                 val dialog = android.app.Dialog(this@SettingsActivity, R.style.Theme_SpatialPlayer_Glass)
                 val panel = org.spatialplayer.ui.GlassSheetLayout(this@SettingsActivity, "Playback diagnostics", { dialog.dismiss() })
                 buildDevice(panel.content)
                 buildDiagnostics(panel.content)
+                activeDialog = dialog
+                activeSheet = panel
+                dialog.setOnDismissListener {
+                    if (activeDialog === dialog) {
+                        activeDialog = null
+                        activeSheet = null
+                    }
+                }
                 org.spatialplayer.ui.GlassTheme.setSheetContent(dialog,panel)
                 org.spatialplayer.ui.GlassTheme.configureSheet(dialog, (resources.displayMetrics.heightPixels * .75f).toInt())
                 org.spatialplayer.ui.GlassTheme.showSheet(dialog,panel)
@@ -158,12 +184,53 @@ class SettingsActivity : AppCompatActivity() {
     private fun buildPlayback(column: LinearLayout) {
         column.addView(sectionHeader(R.string.settings_playback))
 
+        var syncSpatialMode: ((String) -> Unit)? = null
+        var updatingSpatialSwitch = false
+        val spatialSwitch = org.spatialplayer.ui.GlassSwitch(this).apply {
+            isChecked = settings.spatialEnabled
+            contentDescription = getString(R.string.spatial_audio)
+        }
+        val spatialToggleRow = rowShell(
+            getString(R.string.spatial_audio),
+            "Manual override · on/off for current output",
+            spatialSwitch,
+        )
+        spatialToggleRow.setOnClickListener { spatialSwitch.toggle() }
+        spatialSwitch.setOnCheckedChangeListener { _, checked ->
+            if (updatingSpatialSwitch) return@setOnCheckedChangeListener
+            settings.spatialEnabled = checked
+            syncSpatialMode?.invoke(settings.spatialMode)
+            PlaybackEngine.peek()?.setSpatialMode(settings.spatialMode)
+        }
+        column.addView(spatialToggleRow)
+
         column.addView(
-            toggleRow(
-                title = getString(R.string.spatial_audio),
-                subtitle = "Head tracking with a compatible headset",
-                value = settings.spatialEnabled,
-            ) { settings.spatialEnabled = it },
+            segmentedRow(
+                title = "Spatial audio routing",
+                options = listOf(
+                    "Auto" to SettingsStore.SPATIAL_MODE_AUTO,
+                    "Force on" to SettingsStore.SPATIAL_MODE_ON,
+                    "Force off" to SettingsStore.SPATIAL_MODE_OFF,
+                ),
+                selected = settings.spatialMode,
+                hint = { mode ->
+                    when (mode) {
+                        SettingsStore.SPATIAL_MODE_ON -> "Manual override · always request spatial audio"
+                        SettingsStore.SPATIAL_MODE_OFF -> "Manual override · off for all devices"
+                        else -> DeviceCapabilities.spatialRouteSummary(this)
+                    }
+                },
+                bind = { syncSpatialMode = it },
+            ) { mode ->
+                settings.spatialMode = mode
+                updatingSpatialSwitch = true
+                try {
+                    spatialSwitch.isChecked = settings.spatialEnabled
+                } finally {
+                    updatingSpatialSwitch = false
+                }
+                PlaybackEngine.peek()?.setSpatialMode(mode)
+            },
         )
 
         column.addView(
@@ -202,6 +269,7 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun showUpmixEditor() {
+        if (activeDialog?.isShowing == true) return
         val dialog = android.app.Dialog(this, R.style.Theme_SpatialPlayer_Glass)
         val panel = org.spatialplayer.ui.GlassSheetLayout(this, "Stereo stage", { dialog.dismiss() })
         val column = panel.content
@@ -210,7 +278,7 @@ class SettingsActivity : AppCompatActivity() {
         simple.addView(segmentedRow("Sound field", listOf(
             "Surround" to UpmixMode.SURROUND.name, "Wide" to UpmixMode.WIDE.name,
             "Front" to UpmixMode.FRONT.name), settings.upmixMode, ::upmixHint) {
-            settings.upmixMode = it; applyUpmixNow()
+            settings.upmixMode = it; upmixDirty = false; applyUpmixNow()
         })
         buildAdvancedUpmix(advanced)
         fun selectEditor() {
@@ -220,15 +288,36 @@ class SettingsActivity : AppCompatActivity() {
         column.addView(segmentedRow("", listOf("Presets" to "simple", "Matrix" to "advanced"),
             if (settings.upmixAdvanced) "advanced" else "simple") {
             settings.upmixAdvanced = it == "advanced"
+            upmixDirty = false
             applyUpmixNow()
             selectEditor()
             org.spatialplayer.ui.GlassTheme.configureSheet(dialog,dp(680))
         })
         column.addView(simple)
         column.addView(advanced)
+        column.addView(
+            sliderRow(
+                title = "Audio pre-gain",
+                from = SettingsStore.MIN_AUDIO_PRE_GAIN_DB,
+                to = SettingsStore.MAX_AUDIO_PRE_GAIN_DB,
+                step = 1f,
+                value = settings.audioPreGainDb,
+                reading = { v -> if (v > 0f) String.format(java.util.Locale.US, "+%.0f dB", v) else String.format(java.util.Locale.US, "%.0f dB", v) },
+                default = SettingsStore.DEFAULT_AUDIO_PRE_GAIN_DB,
+            ) {
+                settings.audioPreGainDb = it
+                PlaybackEngine.peek()?.setAudioPreGainDb(it)
+            },
+        )
         selectEditor()
+        activeDialog = dialog
         activeSheet = panel
-        dialog.setOnDismissListener { activeSheet = null }
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) {
+                activeDialog = null
+                activeSheet = null
+            }
+        }
         org.spatialplayer.ui.GlassTheme.setSheetContent(dialog,panel)
         org.spatialplayer.ui.GlassTheme.configureSheet(dialog, minOf(dp(680), (resources.displayMetrics.heightPixels * .82f).toInt()))
         org.spatialplayer.ui.GlassTheme.showSheet(dialog,panel)
@@ -256,6 +345,7 @@ class SettingsActivity : AppCompatActivity() {
         val channelButtons = ArrayList<TextView>()
         fun save() {
             settings.upmixMatrix = matrix.encode()
+            upmixDirty = true
             upmixHandler.removeCallbacks(applyMatrix)
             upmixHandler.postDelayed(applyMatrix, 250L)
         }
@@ -372,7 +462,12 @@ class SettingsActivity : AppCompatActivity() {
                 default = default.toFloat(),
             ) { applied ->
                 val snapped = applied.toInt().coerceIn(UpmixMatrix.MIN_GAIN, UpmixMatrix.MAX_GAIN)
-                bar.progress = snapped - UpmixMatrix.MIN_GAIN
+                updating = true
+                try {
+                    bar.progress = snapped - UpmixMatrix.MIN_GAIN
+                } finally {
+                    updating = false
+                }
                 reading.text = percent(snapped)
                 onValue(snapped)
             }
@@ -435,6 +530,7 @@ class SettingsActivity : AppCompatActivity() {
 
     /** Pushes the mapping at the running player, so a change is audible before leaving this screen. */
     private fun applyUpmixNow() {
+        upmixDirty = false
         PlaybackEngine.peek()?.reloadUpmixSettings()
     }
 
@@ -469,7 +565,25 @@ class SettingsActivity : AppCompatActivity() {
             ) { settings.verticalGain = it },
         )
 
-
+        val canWrite = android.provider.Settings.System.canWrite(this)
+        column.addView(
+            infoRow(
+                "System brightness control",
+                if (canWrite) "Unified · brightness gesture adjusts system brightness directly"
+                else "Tap to allow modifying system brightness instead of a per-window override",
+            ).apply {
+                setOnClickListener {
+                    runCatching {
+                        startActivity(
+                            android.content.Intent(
+                                android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                android.net.Uri.parse("package:$packageName"),
+                            ),
+                        )
+                    }
+                }
+            },
+        )
     }
 
     private fun buildDevice(column: LinearLayout) {
@@ -599,7 +713,10 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun toggleRow(title: String, subtitle: String?, value: Boolean, onChange: (Boolean) -> Unit): View {
-        val toggle = org.spatialplayer.ui.GlassSwitch(this).apply { isChecked = value }
+        val toggle = org.spatialplayer.ui.GlassSwitch(this).apply {
+            isChecked = value
+            contentDescription = title
+        }
         val row = rowShell(title, subtitle, toggle)
         row.setOnClickListener { toggle.toggle() }
         toggle.setOnCheckedChangeListener { _, checked -> onChange(checked) }
@@ -648,8 +765,8 @@ class SettingsActivity : AppCompatActivity() {
         fun restyle(active: String) {
             for ((value, view) in buttons) {
                 view.isSelected = value == active
-                view.setTextColor(if (value == active) 0xFFFFFFFF.toInt() else 0xC7FFFFFF.toInt())
-                view.tag = if (value == active) R.id.glass_role_button_active else R.id.glass_role_button
+                view.setTextColor(if (value == active) 0xFFFFFFFF.toInt() else 0xD4FFFFFF.toInt())
+                view.tag = if (value == active) R.id.glass_role_chip_active else R.id.glass_role_chip
                 GlassInstaller.apply(view)
             }
         }
@@ -659,10 +776,10 @@ class SettingsActivity : AppCompatActivity() {
                 setBackgroundResource(R.drawable.bg_glass_button)
                 text = label
                 typeface = org.spatialplayer.ui.UiTypography.body(this@SettingsActivity)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 gravity = Gravity.CENTER
                 setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_primary))
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setPadding(dp(14), dp(6), dp(14), dp(6))
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
@@ -674,11 +791,11 @@ class SettingsActivity : AppCompatActivity() {
             Haptics.attachTo(button)
             buttons[value] = button
             button.maxLines = 1
-            button.minHeight = dp(44)
+            button.minHeight = dp(34)
             strip.addView(
                 button,
                 LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                    rightMargin = dp(6)
+                    rightMargin = dp(8)
                 },
             )
         }

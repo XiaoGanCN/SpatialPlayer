@@ -66,9 +66,11 @@ object LightSourceController : SensorEventListener {
     @Volatile
     private var lightY = DEFAULT_Y
 
-    private val listeners = LinkedHashSet<View>()
+    private val listeners = java.util.Collections.newSetFromMap(java.util.WeakHashMap<View, Boolean>())
+    private val detachListeners = java.util.WeakHashMap<View, View.OnAttachStateChangeListener>()
     private var sensorManager: SensorManager? = null
     private var sensor: Sensor? = null
+    @Volatile
     private var registered = false
     private var lastNotifiedX = DEFAULT_X
     private var lastNotifiedY = DEFAULT_Y
@@ -95,28 +97,39 @@ object LightSourceController : SensorEventListener {
 
     /** Registers [view] as needing a redraw when the light moves. Idempotent. */
     fun register(view: View) {
-        if(synchronized(listeners) {listeners.contains(view)})return
+        if (!view.isAttachedToWindow) return
+        if (synchronized(listeners) { listeners.contains(view) }) return
         if (useless(view.context)) return
         synchronized(listeners) {
-            if (!listeners.add(view)) return
-            if (registered) return
-            val manager = view.context.applicationContext
-                .getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-            if (manager == null) {
-                Log.w(TAG, "no SensorManager; the light will stay fixed")
-                return
+            if (listeners.contains(view)) return
+            if (!registered) {
+                val manager = view.context.applicationContext
+                    .getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+                if (manager == null) {
+                    Log.w(TAG, "no SensorManager; the light will stay fixed")
+                    return
+                }
+                val found = manager.getDefaultSensor(Sensor.TYPE_GRAVITY)
+                    ?: manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+                if (found == null) {
+                    Log.w(TAG, "no gravity or accelerometer; the light will stay fixed")
+                    return
+                }
+                manager.registerListener(this, found, SensorManager.SENSOR_DELAY_GAME)
+                sensorManager = manager
+                sensor = found
+                registered = true
+                Log.i(TAG, "sensor light registered on ${found.name}")
             }
-            val found = manager.getDefaultSensor(Sensor.TYPE_GRAVITY)
-                ?: manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-            if (found == null) {
-                Log.w(TAG, "no gravity or accelerometer; the light will stay fixed")
-                return
+            listeners.add(view)
+            val detachListener = object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    unregister(v)
+                }
             }
-            manager.registerListener(this, found, SensorManager.SENSOR_DELAY_GAME)
-            sensorManager = manager
-            sensor = found
-            registered = true
-            Log.i(TAG, "sensor light registered on ${found.name}")
+            detachListeners[view] = detachListener
+            view.addOnAttachStateChangeListener(detachListener)
         }
     }
 
@@ -131,8 +144,10 @@ object LightSourceController : SensorEventListener {
 
     /** Drops [view]; the sensor is released with the last one, so an idle screen costs nothing. */
     fun unregister(view: View) {
+        val removedListener: View.OnAttachStateChangeListener?
         synchronized(listeners) {
             listeners.remove(view)
+            removedListener = detachListeners.remove(view)
             if (listeners.isEmpty() && registered) {
                 sensorManager?.unregisterListener(this)
                 sensorManager = null
@@ -145,6 +160,7 @@ object LightSourceController : SensorEventListener {
                 lastNotifiedY = DEFAULT_Y
             }
         }
+        removedListener?.let { view.removeOnAttachStateChangeListener(it) }
     }
 
     /** True when tracking the light would cost more than it is worth. */
@@ -164,7 +180,8 @@ object LightSourceController : SensorEventListener {
 
         // Device axes -> screen axes. A landscape phone reports world-up on a different axis.
         val rotation = synchronized(listeners) {
-            listeners.firstOrNull()?.display?.rotation ?: Surface.ROTATION_0
+            listeners.firstNotNullOfOrNull { if (it.isAttachedToWindow) it.display else null }?.rotation
+                ?: Surface.ROTATION_0
         }
         val ux: Float
         val uy: Float
@@ -230,7 +247,17 @@ object LightSourceController : SensorEventListener {
             lastLoggedAt = now
             Log.i(TAG, "light dir ${"%.3f".format(nx)}, ${"%.3f".format(ny)} tilt=${"%.2f".format(tilt)}")
         }
-        synchronized(listeners) { listeners.toList() }.forEach { org.spatialplayer.ui.backdrop.NativeBackdropRenderer.invalidateLight(it); it.postInvalidateOnAnimation() }
+        val snapshot = synchronized(listeners) { listeners.toList() }
+        for (view in snapshot) {
+            if (!view.isAttachedToWindow) {
+                unregister(view)
+                continue
+            }
+            if (view.windowVisibility == View.VISIBLE && view.isShown) {
+                org.spatialplayer.ui.backdrop.NativeBackdropRenderer.invalidateLight(view)
+                view.postInvalidateOnAnimation()
+            }
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
