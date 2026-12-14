@@ -296,7 +296,7 @@ half4 main(float2 coord) {
         }
     }
 
-    private val density = owner.resources.displayMetrics.density
+    private var density = owner.resources.displayMetrics.density
     private var style: GlassStyle = initialStyle
     private var released = false
     private var wasVisible = false
@@ -525,6 +525,9 @@ half4 main(float2 coord) {
             renderers[owner] = this
         }
 
+        val curDensity = owner.resources.displayMetrics.density
+        val densityChanged = curDensity != density
+        if (densityChanged) density = curDensity
         val wf = w.toFloat()
         val hf = h.toFloat()
         val minDim = min(wf, hf)
@@ -541,7 +544,7 @@ half4 main(float2 coord) {
         val rawRadius = if (style.cornerRadiusPx > 500f * density) minDim * 0.5f else style.cornerRadiusPx
         val r = rawRadius.coerceIn(0f, minDim * 0.5f)
 
-        val geomChanged = w != lastW || h != lastH || pad != lastPad || r != lastRadius || interactive != lastInteractive
+        val geomChanged = densityChanged || w != lastW || h != lastH || pad != lastPad || r != lastRadius || interactive != lastInteractive
         if (geomChanged) {
             lastW = w
             lastH = h

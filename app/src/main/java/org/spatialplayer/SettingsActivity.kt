@@ -575,7 +575,23 @@ class SettingsActivity : AppCompatActivity() {
                 )
             }
         }
-        column.addView(glassGroupCard(sensitivityItem, brightnessItem))
+        val highResMode = org.spatialplayer.ui.HighRefreshRate.highestResolutionMode(this)
+        val gestureItems = ArrayList<View>(4)
+        gestureItems += sensitivityItem
+        if (highResMode != null) {
+            gestureItems += toggleItem(
+                title = "Native 4K display mode",
+                subtitle = "Switch panel to ${highResMode.physicalWidth}×${highResMode.physicalHeight} @ ${highResMode.refreshRate.toInt()} Hz for >1080p video",
+                value = settings.native4kDisplayMode,
+            ) { settings.native4kDisplayMode = it }
+        }
+        gestureItems += toggleItem(
+            title = "Consistent SDR color (GPU)",
+            subtitle = "Render SDR video via GPU TextureView (avoids HWC gamma shift; HDR stays native)",
+            value = settings.sdrGpuComposition,
+        ) { settings.sdrGpuComposition = it }
+        gestureItems += brightnessItem
+        column.addView(glassGroupCard(*gestureItems.toTypedArray()))
     }
 
     private fun buildTools(column: LinearLayout) {

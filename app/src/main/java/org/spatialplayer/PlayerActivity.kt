@@ -229,6 +229,10 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (settings.native4kDisplayMode) {
+            org.spatialplayer.ui.HighRefreshRate.applyDisplayMode(window, true)
+        }
+        createdDensityDpi = resources.configuration.densityDpi
         binding = ActivityPlayerBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -1198,6 +1202,9 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
     private var brightnessAccumulator = Float.MIN_VALUE
     private var hdrWindowBoostEnabled = true
+    private var sdrTextureView: android.view.TextureView? = null
+    private var usingSdrTextureView = false
+    private var createdDensityDpi = 0
 
     override fun onBrightnessDelta(delta: Float) {
         if (android.provider.Settings.System.canWrite(this)) {
@@ -1289,6 +1296,74 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     }
 
     /**
+     * Votes for the panel's native 4K hardware mode (e.g. `1644×3840 @ 120 Hz` on Xperia 1 V)
+     * when playing >1080p video and the setting is enabled, returning to the system default mode
+     * for <=1080p/audio or when the player leaves the foreground.
+     */
+    private fun syncDisplayMode() {
+        val vw = maxOf(videoSize?.width ?: 0, engine.player?.videoFormat?.width ?: 0)
+        val vh = maxOf(videoSize?.height ?: 0, engine.player?.videoFormat?.height ?: 0)
+        val wants4k = settings.native4kDisplayMode && engine.hasVideo && (vw > 1920 || vh > 1096)
+        org.spatialplayer.ui.HighRefreshRate.applyDisplayMode(window, wants4k)
+    }
+
+    /**
+     * Routes SDR video through a GPU `TextureView` when [SettingsStore.sdrGpuComposition] is enabled
+     * so SDR gamma stays 100% consistent across all zoom levels (avoiding HWC vs GPU transfer shifts),
+     * while always keeping HDR10 / HLG / Dolby Vision on native zero-copy `SurfaceView`.
+     */
+    private fun syncVideoOutputSurface() {
+        val player = engine.player ?: return
+        val surfaceView = binding.playerView.videoSurfaceView as? android.view.SurfaceView
+        val isHdrStream = PlaybackReport.hdrLabel(player.videoFormat) != null
+        val wantTexture = settings.sdrGpuComposition && engine.hasVideo && !isHdrStream
+        if (wantTexture) {
+            val tex = sdrTextureView ?: android.view.TextureView(this).also { tv ->
+                val contentFrame = binding.playerView.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_content_frame)
+                if (contentFrame != null) {
+                    // Insert right after SurfaceView (index 1, below exo_shutter and subtitles)
+                    // so subtitles stay visible above the TextureView video layer.
+                    val insertIdx = if (surfaceView != null) {
+                        (contentFrame.indexOfChild(surfaceView) + 1).coerceIn(0, contentFrame.childCount)
+                    } else {
+                        0
+                    }
+                    contentFrame.addView(
+                        tv,
+                        insertIdx,
+                        ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+                    )
+                }
+                sdrTextureView = tv
+            }
+            if (tex.visibility != View.VISIBLE) tex.visibility = View.VISIBLE
+            if (!usingSdrTextureView) {
+                usingSdrTextureView = true
+                // Bind TextureView BEFORE hiding SurfaceView so SurfaceView's surfaceDestroyed
+                // callback never clears the newly attached TextureView on ExoPlayer.
+                if (surfaceView != null) player.clearVideoSurfaceView(surfaceView)
+                player.setVideoTextureView(tex)
+            }
+            if (surfaceView != null && surfaceView.visibility != View.GONE) surfaceView.visibility = View.GONE
+            binding.controlGlass.backdropTextureSource = tex
+            binding.controlGlass.start()
+        } else {
+            val hadTexture = usingSdrTextureView
+            usingSdrTextureView = false
+            if (surfaceView != null && surfaceView.visibility != View.VISIBLE) surfaceView.visibility = View.VISIBLE
+            sdrTextureView?.let { tv ->
+                if (hadTexture) player.clearVideoTextureView(tv)
+                if (tv.visibility != View.GONE) tv.visibility = View.GONE
+            }
+            if (surfaceView != null) {
+                if (hadTexture) player.setVideoSurfaceView(surfaceView)
+                binding.controlGlass.backdropSource = surfaceView
+                binding.controlGlass.start()
+            }
+        }
+    }
+
+    /**
      * Volume drag.
      *
      * The accumulated fraction is kept rather than rounding each event, because a single small
@@ -1326,9 +1401,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
      * canvas, which does not contain the video.
      */
     private fun attachGlassBackdrop() {
-        val surface = binding.playerView.videoSurfaceView as? android.view.SurfaceView ?: return
-        binding.controlGlass.backdropSource = surface
-        binding.controlGlass.start()
+        syncVideoOutputSurface()
     }
 
     private fun startAmbientSampling() {
@@ -1465,17 +1538,14 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
      */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // A first pass so anything that can be answered from the current geometry is not left stale
-        // until the next layout. It is *not* trusted: at this point the player view has not been
-        // re-measured, so `container.width/height` are still the pre-rotation values and the rect
-        // derived from them is wrong - measured, that is a 16:9 picture drawn as a 424-pixel-wide
-        // band in a 1096-pixel window.
+        if (newConfig.densityDpi != 0 && createdDensityDpi != 0 && newConfig.densityDpi != createdDensityDpi) {
+            // Native 4K display mode changed densityDpi (e.g. 420 <-> 630 dpi). Recreate so all
+            // XML dp layouts, icons, and glass controls re-inflate at the exact new DPI while
+            // PlaybackEngine continues seamlessly.
+            recreate()
+            return
+        }
         updateVideoRect()
-        // So the authoritative pass is scheduled rather than inferred. It used to depend on the
-        // player view's layout-change listener firing afterwards, which is a property of how
-        // SurfaceView resizes - and the wash was reported out of bounds after a rotation three
-        // times, so that inference has not held. Two passes are enough and harmless: the second
-        // computes the same rect and `updateVideoRect` is idempotent.
         scheduleVideoRectRefresh()
     }
 
@@ -1506,6 +1576,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             engine.play()
         }
         syncWindowHdrMode()
+        syncDisplayMode()
         spatialAvailableCached = DeviceCapabilities.spatialSnapshot(this, forceRefresh = true).available
         headTracking.start(
             resolveHeadTrackingMode(settings.headTrackingCenterMode),
@@ -1579,6 +1650,8 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
         if (::gestures.isInitialized) gestures.verticalGain = settings.verticalGain
         if (::headTracking.isInitialized) headTracking.refreshIfNeeded()
+        syncDisplayMode()
+        syncVideoOutputSurface()
 
     }
 
@@ -1594,6 +1667,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
      * says nothing, and the answer is only known once the tracks are known.
      */
     private fun shouldPauseForBackground(): Boolean {
+        if (isChangingConfigurations) return false
         // Old screens can finish their transitions after the shared engine loads a new item.
         if (engine.listener !== this || engine.currentMediaUri != mediaUri) return false
         if (isInPictureInPictureMode) {
@@ -1684,16 +1758,17 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         panelProbeReceiver = null
         // Unbind PlayerView before releasing/retaining the engine so background audio does not
         // hold a strong reference to this destroyed Activity's view hierarchy via ExoPlayer.
+        sdrTextureView?.let { if (usingSdrTextureView) engine.player?.clearVideoTextureView(it) }
+        usingSdrTextureView = false
         binding.playerView.player = null
         // Detach before letting go: background audio keeps the engine alive, and it must not keep a
         // destroyed activity (and its whole view tree) alive with it.
         if (engine.listener === this) engine.listener = null
-        PlaybackEngine.releaseIfIdle(engine)
-        // Nothing is playing, so there is nothing for the session to publish; leaving the service
-        // started would keep an idle notification slot claimed for as long as the process lives.
-        // When audio *is* playing the engine survives and the service stays with it.
-        if (PlaybackEngine.peek() == null) {
-            stopService(Intent(this, PlaybackService::class.java))
+        if (!isChangingConfigurations) {
+            PlaybackEngine.releaseIfIdle(engine)
+            if (PlaybackEngine.peek() == null) {
+                stopService(Intent(this, PlaybackService::class.java))
+            }
         }
         super.onDestroy()
     }
@@ -1777,6 +1852,8 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         }
         mediaTracks = MediaTracks.from(tracks)
         syncWindowHdrMode()
+        syncDisplayMode()
+        syncVideoOutputSurface()
         // A track change can flip which selection is active, so refresh any open control panel.
         when (inspectorSheet.shownPanel) {
             InspectorSheet.Panel.AUDIO -> populateAudioPanel()
@@ -1815,6 +1892,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
     override fun onEngineVideoSize(size: VideoSize) {
         videoSize = size
+        syncDisplayMode()
         updateVideoRect()
     }
 
@@ -1839,6 +1917,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     override fun onEngineFirstFrame() {
         engine.player?.videoSize?.takeIf { it.width > 0 && it.height > 0 }?.let { videoSize = it }
         syncWindowHdrMode()
+        syncDisplayMode()
         updateVideoRect()
         attachGlassBackdrop()
         // Only meaningful once the surface actually has a frame in it.
@@ -1864,6 +1943,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
     override fun onEnginePlayerChanged(player: ExoPlayer) {
         if (!::binding.isInitialized || isDestroyed) return
+        usingSdrTextureView = false
         if (binding.playerView.player !== player) {
             binding.playerView.player = player
         }
@@ -2255,12 +2335,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                 panels.populateHeadTrackingPanel(headTracking.state)
             }
             InspectorSheet.Panel.SCALING -> populateScalingPanel()
-            InspectorSheet.Panel.PLAYBACK -> panels.populatePlaybackPanel(
-                ambientEnabled,
-                doubleTapJumpMs,
-                window.attributes.screenBrightness,
-                hdrWindowBoostEnabled,
-            )
+            InspectorSheet.Panel.PLAYBACK -> populatePlaybackPanel()
             InspectorSheet.Panel.SPEED -> populateSpeedPanel()
             InspectorSheet.Panel.CHAPTERS -> populateChaptersPanel()
             // Inspection and Metadata render from `onReadoutRequested`, so there is nothing to push.
@@ -2304,6 +2379,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                     windowColorModeLabel = colorModeLabel,
                     brightnessUnified = android.provider.Settings.System.canWrite(this),
                     rootPanelHdrSummary = cachedRootHdrSummary,
+                    surfaceModeLabel = if (usingSdrTextureView) "TextureView (GPU SDR)" else "SurfaceView (native)",
                 )
             }
 
@@ -2526,6 +2602,18 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                 showFeedback("Brightness: system auto")
             }
 
+            choice.value == "native_4k_toggle" -> {
+                settings.native4kDisplayMode = !settings.native4kDisplayMode
+                syncDisplayMode()
+                showFeedback(if (settings.native4kDisplayMode) "Native 4K mode: On" else "Native 4K mode: Off")
+            }
+
+            choice.value == "sdr_gpu_toggle" -> {
+                settings.sdrGpuComposition = !settings.sdrGpuComposition
+                syncVideoOutputSurface()
+                showFeedback(if (settings.sdrGpuComposition) "Consistent SDR color: On" else "Consistent SDR color: Off")
+            }
+
             choice.value == "hdr_boost_toggle" -> {
                 hdrWindowBoostEnabled = !hdrWindowBoostEnabled
                 syncWindowHdrMode()
@@ -2539,14 +2627,24 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         }
         startAmbientSampling()
         if (inspectorSheet.shownPanel == InspectorSheet.Panel.PLAYBACK) {
-            panels.populatePlaybackPanel(
-                ambientEnabled,
-                doubleTapJumpMs,
-                window.attributes.screenBrightness,
-                hdrWindowBoostEnabled,
-            )
+            populatePlaybackPanel()
         }
         else populateScalingPanel()
+    }
+
+    private fun populatePlaybackPanel() {
+        val highMode = org.spatialplayer.ui.HighRefreshRate.highestResolutionMode(window)
+        panels.populatePlaybackPanel(
+            ambientEnabled = ambientEnabled,
+            doubleTapJumpMs = doubleTapJumpMs,
+            manualBrightness = window.attributes.screenBrightness,
+            hdrWindowBoost = hdrWindowBoostEnabled,
+            native4kAvailable = highMode != null,
+            native4kLabel = highMode?.let { "${it.physicalWidth}×${it.physicalHeight} @ ${it.refreshRate.toInt()} Hz" },
+            native4kEnabled = settings.native4kDisplayMode,
+            sdrGpuEnabled = settings.sdrGpuComposition,
+            sdrGpuActiveNow = usingSdrTextureView,
+        )
     }
 
     /**

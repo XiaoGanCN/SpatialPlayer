@@ -425,8 +425,13 @@ internal class PlayerPanels(
         doubleTapJumpMs: Long,
         manualBrightness: Float = -1f,
         hdrWindowBoost: Boolean = true,
+        native4kAvailable: Boolean = false,
+        native4kLabel: String? = null,
+        native4kEnabled: Boolean = true,
+        sdrGpuEnabled: Boolean = false,
+        sdrGpuActiveNow: Boolean = false,
     ) {
-        val choices = ArrayList<InspectorSheet.Choice>(6)
+        val choices = ArrayList<InspectorSheet.Choice>(8)
         choices += InspectorSheet.Choice(
             panel = InspectorSheet.Panel.PLAYBACK,
             value = if (ambientEnabled) "ambient_off" else "ambient_on",
@@ -450,6 +455,41 @@ internal class PlayerPanels(
             section = "Gestures",
         )
         val canWriteBrightness = android.provider.Settings.System.canWrite(context)
+        var displaySectionAdded = false
+        fun displaySection(): String? = if (!displaySectionAdded) {
+            displaySectionAdded = true
+            "Display & HDR"
+        } else {
+            null
+        }
+        if (native4kAvailable) {
+            choices += InspectorSheet.Choice(
+                panel = InspectorSheet.Panel.PLAYBACK,
+                value = "native_4k_toggle",
+                title = "Native 4K display mode",
+                subtitle = if (native4kEnabled) {
+                    "On · switches panel to ${native4kLabel ?: "native 4K"} for >1080p video"
+                } else {
+                    "Off · stays in system display resolution"
+                },
+                selected = native4kEnabled,
+                enabled = true,
+                section = displaySection(),
+            )
+        }
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.PLAYBACK,
+            value = "sdr_gpu_toggle",
+            title = "Consistent SDR color (GPU)",
+            subtitle = when {
+                sdrGpuEnabled && sdrGpuActiveNow -> "Active · TextureView GPU SDR (no HWC gamma shift)"
+                sdrGpuEnabled -> "On · HDR stays native SurfaceView; SDR uses GPU"
+                else -> "Off · native zero-copy SurfaceView"
+            },
+            selected = sdrGpuEnabled,
+            enabled = true,
+            section = displaySection(),
+        )
         if (!canWriteBrightness) {
             choices += InspectorSheet.Choice(
                 panel = InspectorSheet.Panel.PLAYBACK,
@@ -458,7 +498,7 @@ internal class PlayerPanels(
                 subtitle = "Allow brightness gesture to control system brightness (avoids capping HDR)",
                 selected = false,
                 enabled = true,
-                section = "Display & HDR",
+                section = displaySection(),
             )
         }
         if (manualBrightness >= 0f) {
@@ -469,7 +509,7 @@ internal class PlayerPanels(
                 subtitle = String.format(Locale.US, "Currently manual %.0f%% (can cap HDR peak brightness)", manualBrightness * 100f),
                 selected = false,
                 enabled = true,
-                section = if (canWriteBrightness) "Display & HDR" else null,
+                section = displaySection(),
             )
         }
         choices += InspectorSheet.Choice(
@@ -479,7 +519,7 @@ internal class PlayerPanels(
             subtitle = if (hdrWindowBoost) "On · requests extended HDR display headroom" else "Off · default SDR window mode",
             selected = hdrWindowBoost,
             enabled = true,
-            section = if (canWriteBrightness && manualBrightness < 0f) "Display & HDR" else null,
+            section = displaySection(),
         )
         choices += InspectorSheet.Choice(
             panel = InspectorSheet.Panel.PLAYBACK,

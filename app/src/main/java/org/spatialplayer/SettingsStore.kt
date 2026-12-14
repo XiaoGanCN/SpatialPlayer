@@ -205,6 +205,20 @@ class SettingsStore(context: Context) {
             }
         }
 
+    /** Switch 4K-capable displays (e.g. Xperia 1 V) to native 4K mode during >1080p playback. */
+    var native4kDisplayMode: Boolean
+        get() = prefs.getBoolean(KEY_NATIVE_4K_MODE, false)
+        set(value) {
+            if (value != native4kDisplayMode) prefs.edit().putBoolean(KEY_NATIVE_4K_MODE, value).apply()
+        }
+
+    /** Route SDR video through GPU TextureView for consistent ~2.2 gamma (HDR stays native SurfaceView). */
+    var sdrGpuComposition: Boolean
+        get() = prefs.getBoolean(KEY_SDR_GPU_COMPOSITION, false)
+        set(value) {
+            if (value != sdrGpuComposition) prefs.edit().putBoolean(KEY_SDR_GPU_COMPOSITION, value).apply()
+        }
+
     companion object {
         const val FILE = "spatial_player"
 
@@ -233,6 +247,8 @@ class SettingsStore(context: Context) {
         const val KEY_SUBTITLE_GLASS = "subtitle_glass_background"
         const val KEY_HT_CENTER_MODE = "head_tracking_center_mode"
         const val KEY_HT_FOLLOW_DPS = "head_tracking_follow_dps"
+        const val KEY_NATIVE_4K_MODE = "native_4k_display_mode"
+        const val KEY_SDR_GPU_COMPOSITION = "sdr_gpu_composition"
 
         const val HT_CENTER_SYSTEM = "SYSTEM"
         const val HT_CENTER_LOCKED = "LOCKED"

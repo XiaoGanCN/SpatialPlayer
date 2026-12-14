@@ -51,6 +51,9 @@ class LiquidGlassView @JvmOverloads constructor(
     var backdropSource: SurfaceView?
         get() = video.source
         set(value) { video.source = value; if (isAttachedToWindow) start() }
+    var backdropTextureSource: android.view.TextureView?
+        get() = video.textureSource
+        set(value) { video.textureSource = value; if (isAttachedToWindow) start() }
     init {
         setWillNotDraw(false)
         // Allow pressed child buttons inside the capsule to expand into our padding instead of

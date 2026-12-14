@@ -33,6 +33,7 @@ object PlaybackReport {
         windowColorModeLabel: String = "default",
         brightnessUnified: Boolean = false,
         rootPanelHdrSummary: String? = null,
+        surfaceModeLabel: String = "SurfaceView (native)",
     ): String = buildString {
         section("HDR MAPPING")
         val color = videoFormat?.colorInfo
@@ -64,6 +65,7 @@ object PlaybackReport {
             if (hdr.hdrSdrRatioAvailable) String.format(Locale.US, "%.2fx (SDR UI window)", hdr.hdrSdrRatio) else "unavailable",
         )
         row("window color mode", windowColorModeLabel)
+        row("video surface", surfaceModeLabel)
         row(
             "window brightness",
             when {
