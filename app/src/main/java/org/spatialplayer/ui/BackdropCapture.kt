@@ -120,9 +120,9 @@ internal class BackdropCapture {
         }
         return view.isDirty || view.isLayoutRequested
     }
-    fun draw(canvas: Canvas, source: View, glass: View, includeGlass: Boolean = false) {
+    fun draw(canvas: Canvas, source: View, glass: View?, includeGlass: Boolean = false) {
         ancestors.clear()
-        var parent = glass.parent
+        var parent = glass?.parent
         while (parent is View) { ancestors.add(parent); parent = parent.parent }
         try {
             record(canvas, source, glass, ancestors, includeGlass)
@@ -131,9 +131,14 @@ internal class BackdropCapture {
         }
     }
 
-    private fun record(canvas: Canvas, view: View, glass: View, ancestors: Set<View>, includeGlass: Boolean) {
+    private fun record(canvas: Canvas, view: View, glass: View?, ancestors: Set<View>, includeGlass: Boolean) {
         if (view is androidx.compose.ui.platform.AbstractComposeView || view is TopFadeBlurView || view === glass || view.visibility != View.VISIBLE || view.alpha <= 0f) return
-        if ((view !is ViewGroup || view.clipChildren) && canvas.quickReject(0f,0f,view.width.toFloat(),view.height.toFloat())) return
+        if (view !is ViewGroup || view.clipChildren) {
+            if (canvas.quickReject(0f, 0f, view.width.toFloat(), view.height.toFloat())) return
+        } else {
+            val pad = 48f
+            if (canvas.quickReject(-pad, -pad, view.width + pad, view.height + pad)) return
+        }
         // A neighboring glass display list can refer back to this pane. Never sample it.
         if (!includeGlass && GlassInstaller.isGlass(view) && view !in ancestors) return
         if (view !is ViewGroup) {

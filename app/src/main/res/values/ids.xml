@@ -55,4 +55,5 @@
     <item name="glass_role_panel_active" type="id" />
     <item name="sheet_resize" type="id" />
     <item name="sheet_height_animation" type="id" />
+    <item name="haptics_attached" type="id" />
 </resources>

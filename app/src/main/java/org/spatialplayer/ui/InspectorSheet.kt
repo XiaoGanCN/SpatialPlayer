@@ -31,6 +31,7 @@ class InspectorSheet @JvmOverloads constructor(
         DECODER(R.string.decoder_settings),
         SUBTITLES(R.string.subtitle_settings),
         AUDIO(R.string.audio_settings),
+        HEAD_TRACKING(R.string.head_tracking_title),
         SCALING(R.string.aspect_settings),
         PLAYBACK(R.string.settings_playback),
         SPEED(R.string.speed),
@@ -105,10 +106,33 @@ class InspectorSheet @JvmOverloads constructor(
 
     private var isHiding = false
     private var speedUpdater: ((Float) -> Unit)? = null
+    private var readoutView: TextView? = null
+    private var headTrackingDial: HeadTrackingDialView? = null
+    private var lastHeadTrackingState: org.spatialplayer.media.HeadTrackingController.State? = null
+
+    var onHeadTrackingDialDragged: ((stageYawDeg: Float, commitAnchor: Boolean) -> Unit)? = null
+    var onHeadTrackingRecenter: (() -> Unit)? = null
+
+    fun updateHeadTrackingState(state: org.spatialplayer.media.HeadTrackingController.State) {
+        lastHeadTrackingState = state
+        headTrackingDial?.updateState(state)
+    }
 
     val isOpen: Boolean get() = dialog?.isShowing == true && !isHiding
 
     val shownPanel: Panel get() = currentPanel
+
+    /** Updates read-only INSPECTION / METADATA text in place without rebuilding the panel. */
+    fun refreshReadout() {
+        if (!isOpen) return
+        val panel = currentPanel
+        if (panel != Panel.INSPECTION && panel != Panel.METADATA) return
+        val tv = readoutView ?: return
+        val next = callback?.onReadoutRequested(panel).orEmpty()
+        if (tv.text.toString() != next) {
+            tv.text = next
+        }
+    }
 
     /** Supplies the option rows a panel should display. */
     fun setChoices(panel: Panel, list: List<Choice>) {
@@ -167,11 +191,38 @@ class InspectorSheet @JvmOverloads constructor(
         window.setOnDismissListener(null);window.setOnCancelListener(null)
         pane.animate().setListener(null).cancel()
         pane.alpha = 1f
+        pane.translationY = 0f
         clearDialogRefs()
         return SheetWindow(window,pane)
     }
 
+    /** Called when a live visual-preview slider (e.g. subtitle size/position) starts or stops dragging. */
+    var onPreviewScrubChanged: ((Panel, Boolean) -> Unit)? = null
+
+    private var previewPeeking = false
+
+    private fun setPreviewPeek(active: Boolean) {
+        if (previewPeeking == active) return
+        previewPeeking = active
+        val panel = sheet
+        val win = dialog?.window
+        if (active) {
+            win?.setDimAmount(0f)
+            panel?.animate()?.setListener(null)?.cancel()
+            panel?.animate()?.alpha(0.05f)?.setDuration(120L)?.start()
+        } else {
+            win?.setDimAmount(0.22f)
+            panel?.animate()?.setListener(null)?.cancel()
+            panel?.animate()?.alpha(1f)?.setDuration(160L)?.start()
+        }
+        onPreviewScrubChanged?.invoke(currentPanel, active)
+    }
+
     private fun clearDialogRefs() {
+        if (previewPeeking) {
+            previewPeeking = false
+            onPreviewScrubChanged?.invoke(currentPanel, false)
+        }
         dialog = null
         sheet = null
         titleView = null
@@ -179,6 +230,8 @@ class InspectorSheet @JvmOverloads constructor(
         scrollView = null
         choiceUpdates.clear()
         speedUpdater = null
+        readoutView = null
+        headTrackingDial = null
         isHiding = false
     }
 
@@ -195,7 +248,7 @@ class InspectorSheet @JvmOverloads constructor(
     fun hide() {
         val d = dialog ?: return
         if (!d.isShowing || isHiding) return
-        val sheetView = sheet
+        val sheetView = sheet as? GlassSheetLayout
         if (sheetView == null) {
             clearDialogRefs()
             runCatching { d.dismiss() }
@@ -203,20 +256,12 @@ class InspectorSheet @JvmOverloads constructor(
             return
         }
         isHiding = true
-        sheetView.animate()
-            .setListener(null)
-            .alpha(0f)
-            .setDuration(200L)
-            .withEndAction {
-                if (dialog === d && isHiding) {
-                    clearDialogRefs()
-                    if (d.isShowing && sheetView.isAttachedToWindow) {
-                        runCatching { d.dismiss() }
-                    }
-                    callback?.onSheetClosed()
-                }
+        GlassTheme.dismissSheet(d, sheetView) {
+            if (dialog === d && isHiding) {
+                clearDialogRefs()
+                callback?.onSheetClosed()
             }
-            .start()
+        }
     }
 
     // ------------------------------------------------------------------ construction
@@ -263,27 +308,53 @@ class InspectorSheet @JvmOverloads constructor(
         container.removeAllViews()
         choiceUpdates.clear()
         speedUpdater = null
+        readoutView = null
+        headTrackingDial = null
         renderedPanel=currentPanel
         renderedChoices=choices[currentPanel].orEmpty()
 
         when (currentPanel) {
             Panel.INSPECTION, Panel.METADATA -> {
                 val readout = callback?.onReadoutRequested(currentPanel).orEmpty()
-                container.addView(
-                    TextView(context).apply {
-                        typeface = Typeface.MONOSPACE
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                        setTextColor(ContextCompat.getColor(context, R.color.text_mono))
-                        letterSpacing = 0.02f
-                        setLineSpacing(dp(4).toFloat(), 1f)
-                        text = readout
-                        setTextIsSelectable(true)
-                    },
-                )
+                val tv = TextView(context).apply {
+                    typeface = Typeface.MONOSPACE
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(ContextCompat.getColor(context, R.color.text_mono))
+                    letterSpacing = 0.02f
+                    setLineSpacing(dp(4).toFloat(), 1f)
+                    text = readout
+                    setTextIsSelectable(true)
+                }
+                readoutView = tv
+                container.addView(tv)
             }
 
             Panel.SPEED -> renderSpeed(container)
             else -> {
+                if (currentPanel == Panel.HEAD_TRACKING) {
+                    val dialCard = FrameLayout(context).apply {
+                        setPadding(dp(8), dp(8), dp(8), dp(8))
+                        background = GlassTheme.control(context)
+                        setTag(R.id.glass_role, R.id.glass_role_panel)
+                    }
+                    val dial = HeadTrackingDialView(context).apply {
+                        onStageAngleDragged = { stageYawDeg, commitAnchor ->
+                            onHeadTrackingDialDragged?.invoke(stageYawDeg, commitAnchor)
+                        }
+                        onRecenterRequested = {
+                            onHeadTrackingRecenter?.invoke()
+                        }
+                        lastHeadTrackingState?.let { updateState(it) }
+                    }
+                    headTrackingDial = dial
+                    dialCard.addView(dial, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                    container.addView(
+                        dialCard,
+                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dp(8)
+                        },
+                    )
+                }
                 val list = choices[currentPanel].orEmpty()
                 if (list.isEmpty()) {
                     container.addView(
@@ -361,8 +432,11 @@ class InspectorSheet @JvmOverloads constructor(
         val presets = LinkedHashMap<Float, TextView>()
         fun markPreset() {
             for ((value, button) in presets) {
-                button.setTag(R.id.glass_role, if (kotlin.math.abs(speed-value) < .025f) R.id.glass_role_button_active else R.id.glass_role_button)
-                GlassInstaller.apply(button)
+                val desiredRole = if (kotlin.math.abs(speed - value) < .025f) R.id.glass_role_button_active else R.id.glass_role_button
+                if (button.getTag(R.id.glass_role) != desiredRole || GlassInstaller.material(button) == null) {
+                    button.setTag(R.id.glass_role, desiredRole)
+                    GlassInstaller.apply(button)
+                }
             }
         }
         fun apply(value: Float) {
@@ -450,8 +524,11 @@ class InspectorSheet @JvmOverloads constructor(
             container.alpha=if(next.enabled || next.value.endsWith("_header"))1f else .42f
             if(subtitleView.text.toString()!=next.subtitle)subtitleView.text=next.subtitle
             subtitleView.visibility=if(next.subtitle==null)View.GONE else View.VISIBLE
-            container.setTag(R.id.glass_role,if(next.selected)R.id.glass_role_panel_active else R.id.glass_role_panel)
-            GlassInstaller.apply(container)
+            val nextRole = if (next.selected) R.id.glass_role_panel_active else R.id.glass_role_panel
+            if (container.getTag(R.id.glass_role) != nextRole) {
+                container.setTag(R.id.glass_role, nextRole)
+                GlassInstaller.apply(container)
+            }
         }
 
         container.layoutParams = LinearLayout.LayoutParams(
@@ -557,11 +634,17 @@ class InspectorSheet @JvmOverloads constructor(
                 }
 
                 override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) {
-                    // GlassSlider owns feedback.
+                    // Hide the sheet while adjusting subtitle size or position so the live video
+                    // and subtitle placement remain completely unobstructed.
+                    if (currentPanel == Panel.SUBTITLES) {
+                        setPreviewPeek(true)
+                    }
                 }
 
                 override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) {
-                    // GlassSlider owns feedback.
+                    if (previewPeeking) {
+                        setPreviewPeek(false)
+                    }
                 }
             },
         )

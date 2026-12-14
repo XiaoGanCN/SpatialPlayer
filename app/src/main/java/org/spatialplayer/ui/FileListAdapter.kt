@@ -19,6 +19,7 @@ class FileListAdapter(
     private val items = ArrayList<FileEntry>()
 
     fun submit(list: List<FileEntry>) {
+        if (list == items) return
         val previous = items.size
         items.clear()
         items.addAll(list)
@@ -58,32 +59,46 @@ class FileListAdapter(
     }
 
     class Holder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val density = itemView.resources.displayMetrics.density
         private val icon: ImageView = itemView.findViewById(R.id.rowIcon)
         private val title: TextView = itemView.findViewById(R.id.rowTitle)
         private val meta: TextView = itemView.findViewById(R.id.rowMeta)
+        private val tags: TextView = itemView.findViewById(R.id.rowTags)
+        private var boundEntry: FileEntry? = null
+        private var boundClick: ((FileEntry) -> Unit)? = null
+
         init {
             icon.clipToOutline = true
+            itemView.setOnClickListener {
+                val entry = boundEntry ?: return@setOnClickListener
+                Haptics.release(itemView)
+                boundClick?.invoke(entry)
+            }
         }
-        private val tags: TextView = itemView.findViewById(R.id.rowTags)
 
         fun bind(entry: FileEntry, onClick: (FileEntry) -> Unit, thumbnails: ThumbnailLoader?) {
-            title.text = entry.displayName
+            boundEntry = entry
+            boundClick = onClick
+            if (title.text != entry.displayName) title.text = entry.displayName
 
-            // Only what is actually known. A missing duration used to render as an em dash, which
-            // put a bare "-" in the middle of the line between the duration and the source and read
-            // as a typo rather than as "unknown" - and the sources that leave it empty are the ones
-            // that also supply the artist, so it was the most visible line in the row.
-            val duration = if (entry.durationMs > 0) TextSpans.timecode(entry.durationMs) else null
-            val metaParts = if (!entry.artist.isNullOrBlank()) listOfNotNull(entry.artist, entry.album) else listOfNotNull(duration)
-            meta.text = metaParts.joinToString(" · ")
-            meta.visibility = if (metaParts.isEmpty()) View.GONE else View.VISIBLE
+            val metaText = if (!entry.artist.isNullOrBlank()) {
+                if (!entry.album.isNullOrBlank()) "${entry.artist} · ${entry.album}" else entry.artist
+            } else if (entry.durationMs > 0) {
+                TextSpans.timecode(entry.durationMs)
+            } else {
+                null
+            }
+            if (metaText == null) {
+                if (meta.visibility != View.GONE) meta.visibility = View.GONE
+            } else {
+                if (meta.visibility != View.VISIBLE) meta.visibility = View.VISIBLE
+                if (meta.text != metaText) meta.text = metaText
+            }
 
             val isAudio = entry.mimeType?.startsWith("audio/") == true ||
                 entry.extension in AUDIO_EXTENSIONS
 
-            // Artist and album only when the source actually supplied them; an empty row of
-            // separators would be worse than nothing.
-            tags.visibility = View.GONE
+            if (tags.visibility != View.GONE) tags.visibility = View.GONE
 
             val placeholder = if (isAudio) {
                 ThumbnailLoader.PLACEHOLDER_AUDIO
@@ -95,7 +110,6 @@ class FileListAdapter(
                 if (icon.paddingLeft != 0 || icon.paddingTop != 0 || icon.paddingRight != 0 || icon.paddingBottom != 0) {
                     icon.setPadding(0, 0, 0, 0)
                 }
-                val density = itemView.resources.displayMetrics.density
                 val targetW = ((if (isAudio) AUDIO_ART_DP else VIDEO_SLOT_DP) * density).toInt()
                 val targetH = ((if (isAudio) AUDIO_ART_DP else VIDEO_SLOT_HEIGHT_DP) * density).toInt()
                 val params = icon.layoutParams
@@ -111,15 +125,12 @@ class FileListAdapter(
                 }
                 thumbnails.load(entry.uri, entry.mimeType, isAudio, icon, placeholder)
             } else {
-                // An icon needs its own inset and must not be cropped.
-                val inset = (7 * itemView.resources.displayMetrics.density).toInt()
+                val inset = (7 * density).toInt()
                 icon.setPadding(inset, inset, inset, inset)
                 icon.scaleType = ImageView.ScaleType.CENTER_INSIDE
                 icon.tag = null
                 icon.setImageResource(placeholder)
             }
-
-            itemView.setOnClickListener { Haptics.release(itemView); onClick(entry) }
         }
 
         private companion object {

@@ -91,7 +91,31 @@ object DeviceCapabilities {
         val active: Boolean get() = available && enabled
     }
 
-    fun spatialSnapshot(context: Context): SpatialSnapshot {
+    private val probeFormat by lazy {
+        android.media.AudioFormat.Builder()
+            .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(48_000)
+            .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_5POINT1)
+            .build()
+    }
+
+    private val probeAttributes by lazy {
+        android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+            .build()
+    }
+
+    private const val SPATIAL_CACHE_TTL_MS = 1_500L
+    @Volatile private var cachedSpatial: SpatialSnapshot? = null
+    @Volatile private var cachedSpatialAtMs = 0L
+
+    fun spatialSnapshot(context: Context, forceRefresh: Boolean = false): SpatialSnapshot {
+        val now = android.os.SystemClock.uptimeMillis()
+        val cached = cachedSpatial
+        if (!forceRefresh && cached != null && now - cachedSpatialAtMs < SPATIAL_CACHE_TTL_MS) {
+            return cached
+        }
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val sp: Spatializer? = runCatching { am?.spatializer }.getOrNull()
 
@@ -105,15 +129,6 @@ object DeviceCapabilities {
         // canBeSpatialized asks about a specific audio format on a specific route. Querying the
         // format we actually care about - 5.1 PCM at 48 kHz, the layout movie audio downmixes to -
         // answers "will the system spatialize my multichannel film audio on this output?".
-        val probeFormat = android.media.AudioFormat.Builder()
-            .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(48_000)
-            .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_5POINT1)
-            .build()
-        val probeAttributes = android.media.AudioAttributes.Builder()
-            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
-            .build()
         val canSpatialize = runCatching {
             sp?.canBeSpatialized(probeAttributes, probeFormat) == true
         }.getOrDefault(false)
@@ -129,7 +144,10 @@ object DeviceCapabilities {
             outputCanSpatialize = canSpatialize,
             outputDeviceName = device?.productName?.toString()?.takeIf { it.isNotBlank() },
             outputDeviceTypeLabel = device?.let { deviceTypeLabel(it.type) },
-        )
+        ).also {
+            cachedSpatial = it
+            cachedSpatialAtMs = now
+        }
     }
 
     private fun immersiveLevelLabel(level: Int): String = when (level) {

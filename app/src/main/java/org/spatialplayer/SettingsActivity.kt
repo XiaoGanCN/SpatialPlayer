@@ -114,33 +114,11 @@ class SettingsActivity : AppCompatActivity() {
             insets
         }
 
+        buildAudio(column)
         buildPlayback(column)
         buildDecoding(column)
         buildGestures(column)
-        column.addView(infoRow("Playback diagnostics", "Device, decoder and output details").apply {
-            setOnClickListener {
-                if (activeDialog?.isShowing == true) return@setOnClickListener
-                val dialog = android.app.Dialog(this@SettingsActivity, R.style.Theme_SpatialPlayer_Glass)
-                val panel = org.spatialplayer.ui.GlassSheetLayout(this@SettingsActivity, "Playback diagnostics", { dialog.dismiss() })
-                buildDevice(panel.content)
-                buildDiagnostics(panel.content)
-                activeDialog = dialog
-                activeSheet = panel
-                dialog.setOnDismissListener {
-                    if (activeDialog === dialog) {
-                        activeDialog = null
-                        activeSheet = null
-                    }
-                }
-                org.spatialplayer.ui.GlassTheme.setSheetContent(dialog,panel)
-                org.spatialplayer.ui.GlassTheme.configureSheet(dialog, (resources.displayMetrics.heightPixels * .75f).toInt())
-                org.spatialplayer.ui.GlassTheme.showSheet(dialog,panel)
-            }
-        })
-
-        column.addView(infoRow("Glass playground", "Explore blur, refraction and motion").apply {
-            setOnClickListener { startActivity(android.content.Intent(this@SettingsActivity, GlassPlaygroundActivity::class.java)) }
-        })
+        buildTools(column)
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
         GlassInstaller.apply(root)
@@ -181,48 +159,47 @@ class SettingsActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ sections
 
-    private fun buildPlayback(column: LinearLayout) {
-        column.addView(sectionHeader(R.string.settings_playback))
+    private fun buildAudio(column: LinearLayout) {
+        column.addView(sectionHeader("AUDIO", first = true))
 
-        var syncSpatialMode: ((String) -> Unit)? = null
+        // Single unified Spatial audio item (toggle + full-width Auto/Force pills) grouped with Stereo stage.
+        var syncSpatialChips: ((String) -> Unit)? = null
         var updatingSpatialSwitch = false
         val spatialSwitch = org.spatialplayer.ui.GlassSwitch(this).apply {
             isChecked = settings.spatialEnabled
             contentDescription = getString(R.string.spatial_audio)
         }
-        val spatialToggleRow = rowShell(
-            getString(R.string.spatial_audio),
-            "Manual override · on/off for current output",
-            spatialSwitch,
-        )
-        spatialToggleRow.setOnClickListener { spatialSwitch.toggle() }
-        spatialSwitch.setOnCheckedChangeListener { _, checked ->
-            if (updatingSpatialSwitch) return@setOnCheckedChangeListener
-            settings.spatialEnabled = checked
-            syncSpatialMode?.invoke(settings.spatialMode)
-            PlaybackEngine.peek()?.setSpatialMode(settings.spatialMode)
+        val spatialHint = TextView(this).apply {
+            typeface = org.spatialplayer.ui.UiTypography.body(this@SettingsActivity)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_tertiary))
+            setPadding(0, dp(2), 0, 0)
         }
-        column.addView(spatialToggleRow)
+        fun updateSpatialHint(mode: String) {
+            spatialHint.text = when (mode) {
+                SettingsStore.SPATIAL_MODE_ON -> "Manual override · always request spatial audio"
+                SettingsStore.SPATIAL_MODE_OFF -> "Manual override · off for all devices"
+                else -> DeviceCapabilities.spatialRouteSummary(this)
+            }
+        }
+        updateSpatialHint(settings.spatialMode)
 
-        column.addView(
-            segmentedRow(
-                title = "Spatial audio routing",
+        val spatialItem = rowItem(getString(R.string.spatial_audio), null, spatialSwitch).apply {
+            setOnClickListener { spatialSwitch.toggle() }
+        }
+        Haptics.attachTo(spatialItem)
+        spatialItem.addView(
+            chipStripView(
                 options = listOf(
                     "Auto" to SettingsStore.SPATIAL_MODE_AUTO,
                     "Force on" to SettingsStore.SPATIAL_MODE_ON,
                     "Force off" to SettingsStore.SPATIAL_MODE_OFF,
                 ),
                 selected = settings.spatialMode,
-                hint = { mode ->
-                    when (mode) {
-                        SettingsStore.SPATIAL_MODE_ON -> "Manual override · always request spatial audio"
-                        SettingsStore.SPATIAL_MODE_OFF -> "Manual override · off for all devices"
-                        else -> DeviceCapabilities.spatialRouteSummary(this)
-                    }
-                },
-                bind = { syncSpatialMode = it },
+                bind = { syncSpatialChips = it },
             ) { mode ->
                 settings.spatialMode = mode
+                updateSpatialHint(mode)
                 updatingSpatialSwitch = true
                 try {
                     spatialSwitch.isChecked = settings.spatialEnabled
@@ -232,46 +209,57 @@ class SettingsActivity : AppCompatActivity() {
                 PlaybackEngine.peek()?.setSpatialMode(mode)
             },
         )
+        spatialItem.addView(spatialHint)
+        spatialSwitch.setOnCheckedChangeListener { _, checked ->
+            if (updatingSpatialSwitch) return@setOnCheckedChangeListener
+            settings.spatialEnabled = checked
+            syncSpatialChips?.invoke(settings.spatialMode)
+            updateSpatialHint(settings.spatialMode)
+            PlaybackEngine.peek()?.setSpatialMode(settings.spatialMode)
+        }
 
+        val stereoStageItem = navigationItem("Stereo stage", "Presets, six-channel matrix & audio pre-gain") {
+            showUpmixEditor()
+        }
+        column.addView(glassGroupCard(spatialItem, stereoStageItem))
+    }
+
+    private fun buildPlayback(column: LinearLayout) {
+        column.addView(sectionHeader(R.string.settings_playback))
+
+        // Grouped background playback switches and skip length in one cohesive card.
         column.addView(
-            toggleRow(
-                title = getString(R.string.settings_background_audio),
-                subtitle = null,
-                value = settings.backgroundAudio,
-            ) { settings.backgroundAudio = it },
+            glassGroupCard(
+                toggleItem(
+                    title = getString(R.string.settings_background_audio),
+                    subtitle = null,
+                    value = settings.backgroundAudio,
+                ) { settings.backgroundAudio = it },
+                toggleItem(
+                    title = getString(R.string.settings_background_video),
+                    subtitle = null,
+                    value = settings.backgroundVideo,
+                ) { settings.backgroundVideo = it },
+                sliderItem(
+                    title = getString(R.string.settings_jump_length),
+                    from = SettingsStore.MIN_JUMP_MS / 1000f,
+                    to = SettingsStore.MAX_JUMP_MS / 1000f,
+                    step = 0.5f,
+                    value = settings.doubleTapJumpMs / 1000f,
+                    reading = { getString(R.string.settings_seconds, it) },
+                    default = SettingsStore.DEFAULT_JUMP_MS / 1000f,
+                ) { settings.doubleTapJumpMs = (it * 1000f).toLong() },
+            ),
         )
-
-        column.addView(
-            toggleRow(
-                title = getString(R.string.settings_background_video),
-                subtitle = null,
-                value = settings.backgroundVideo,
-            ) { settings.backgroundVideo = it },
-        )
-
-        column.addView(infoRow("Stereo stage", "Presets and a six-channel matrix · stereo only").apply {
-            setOnClickListener { showUpmixEditor() }
-        })
-
-        column.addView(
-            sliderRow(
-                title = getString(R.string.settings_jump_length),
-                from = SettingsStore.MIN_JUMP_MS / 1000f,
-                to = SettingsStore.MAX_JUMP_MS / 1000f,
-                step = 0.5f,
-                value = settings.doubleTapJumpMs / 1000f,
-                reading = { getString(R.string.settings_seconds, it) },
-                default = SettingsStore.DEFAULT_JUMP_MS / 1000f,
-            ) { settings.doubleTapJumpMs = (it * 1000f).toLong() },
-        )
-
-
     }
 
     private fun showUpmixEditor() {
         if (activeDialog?.isShowing == true) return
         val dialog = android.app.Dialog(this, R.style.Theme_SpatialPlayer_Glass)
-        val panel = org.spatialplayer.ui.GlassSheetLayout(this, "Stereo stage", { dialog.dismiss() })
+        lateinit var panel: org.spatialplayer.ui.GlassSheetLayout
+        panel = org.spatialplayer.ui.GlassSheetLayout(this, "Stereo stage", {
+            org.spatialplayer.ui.GlassTheme.dismissSheet(dialog, panel)
+        })
         val column = panel.content
         val simple = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val advanced = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -318,9 +306,16 @@ class SettingsActivity : AppCompatActivity() {
                 activeSheet = null
             }
         }
-        org.spatialplayer.ui.GlassTheme.setSheetContent(dialog,panel)
+        org.spatialplayer.ui.GlassTheme.setSheetContent(dialog, panel)
         org.spatialplayer.ui.GlassTheme.configureSheet(dialog, minOf(dp(680), (resources.displayMetrics.heightPixels * .82f).toInt()))
-        org.spatialplayer.ui.GlassTheme.showSheet(dialog,panel)
+        org.spatialplayer.ui.GlassTheme.showSheet(dialog, panel)
+        // Pre-warm the hidden Matrix Compose controls after the sheet opens so switching
+        // Presets -> Matrix never stalls the UI thread instantiating 3 BridgeViews on tap.
+        panel.postDelayed({
+            if (dialog.isShowing && advanced.visibility == View.GONE) {
+                org.spatialplayer.ui.backdrop.NativeBackdropRenderer.warmSubtree(advanced)
+            }
+        }, 280L)
     }
 
     /** What the selected preset actually does; shown inside the same card as the options. */
@@ -355,9 +350,12 @@ class SettingsActivity : AppCompatActivity() {
         lateinit var mix:MatrixControls
         fun refresh() {
             channelButtons.forEachIndexed { index, view ->
-                view.setTag(R.id.glass_role, if (index == selected) R.id.glass_role_button_active else R.id.glass_role_button)
+                val desiredRole = if (index == selected) R.id.glass_role_button_active else R.id.glass_role_button
                 view.isSelected = index == selected
-                GlassInstaller.apply(view)
+                if (view.getTag(R.id.glass_role) != desiredRole || GlassInstaller.material(view) == null) {
+                    view.setTag(R.id.glass_role, desiredRole)
+                    GlassInstaller.apply(view)
+                }
             }
             val gains=matrix.gains[selected]
             selectSource(sources.firstOrNull {it.second==gains}?.first.orEmpty())
@@ -550,39 +548,65 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun buildGestures(column: LinearLayout) {
-        column.addView(sectionHeader(R.string.settings_gestures))
-
-        column.addView(
-            sliderRow(
-                title = getString(R.string.settings_vertical_gain),
-                from = SettingsStore.MIN_VERTICAL_GAIN,
-                to = SettingsStore.MAX_VERTICAL_GAIN,
-                step = 0.01f,
-                value = settings.verticalGain,
-                reading = { "%.0f%%".format(it * 100f) },
-                default = SettingsStore.DEFAULT_VERTICAL_GAIN,
-                inputScale = 100f,
-            ) { settings.verticalGain = it },
-        )
+        column.addView(sectionHeader("GESTURES & DISPLAY"))
 
         val canWrite = android.provider.Settings.System.canWrite(this)
+        val sensitivityItem = sliderItem(
+            title = getString(R.string.settings_vertical_gain),
+            from = SettingsStore.MIN_VERTICAL_GAIN,
+            to = SettingsStore.MAX_VERTICAL_GAIN,
+            step = 0.01f,
+            value = settings.verticalGain,
+            reading = { "%.0f%%".format(it * 100f) },
+            default = SettingsStore.DEFAULT_VERTICAL_GAIN,
+            inputScale = 100f,
+        ) { settings.verticalGain = it }
+        val brightnessItem = navigationItem(
+            "System brightness control",
+            if (canWrite) "Unified · brightness gesture adjusts system brightness directly"
+            else "Tap to allow modifying system brightness instead of a per-window override",
+        ) {
+            runCatching {
+                startActivity(
+                    android.content.Intent(
+                        android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                        android.net.Uri.parse("package:$packageName"),
+                    ),
+                )
+            }
+        }
+        column.addView(glassGroupCard(sensitivityItem, brightnessItem))
+    }
+
+    private fun buildTools(column: LinearLayout) {
+        column.addView(sectionHeader("TOOLS & DIAGNOSTICS"))
         column.addView(
-            infoRow(
-                "System brightness control",
-                if (canWrite) "Unified · brightness gesture adjusts system brightness directly"
-                else "Tap to allow modifying system brightness instead of a per-window override",
-            ).apply {
-                setOnClickListener {
-                    runCatching {
-                        startActivity(
-                            android.content.Intent(
-                                android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                                android.net.Uri.parse("package:$packageName"),
-                            ),
-                        )
+            glassGroupCard(
+                navigationItem("Playback diagnostics", "Device, decoder and output details") {
+                    if (activeDialog?.isShowing == true) return@navigationItem
+                    val dialog = android.app.Dialog(this@SettingsActivity, R.style.Theme_SpatialPlayer_Glass)
+                    lateinit var panel: org.spatialplayer.ui.GlassSheetLayout
+                    panel = org.spatialplayer.ui.GlassSheetLayout(this@SettingsActivity, "Playback diagnostics", {
+                        org.spatialplayer.ui.GlassTheme.dismissSheet(dialog, panel)
+                    })
+                    buildDevice(panel.content)
+                    buildDiagnostics(panel.content)
+                    activeDialog = dialog
+                    activeSheet = panel
+                    dialog.setOnDismissListener {
+                        if (activeDialog === dialog) {
+                            activeDialog = null
+                            activeSheet = null
+                        }
                     }
-                }
-            },
+                    org.spatialplayer.ui.GlassTheme.setSheetContent(dialog, panel)
+                    org.spatialplayer.ui.GlassTheme.configureSheet(dialog, (resources.displayMetrics.heightPixels * .75f).toInt())
+                    org.spatialplayer.ui.GlassTheme.showSheet(dialog, panel)
+                },
+                navigationItem("Glass playground", "Explore blur, refraction and motion") {
+                    startActivity(android.content.Intent(this@SettingsActivity, GlassPlaygroundActivity::class.java))
+                },
+            ),
         )
     }
 
@@ -594,28 +618,26 @@ class SettingsActivity : AppCompatActivity() {
         val metrics = resources.displayMetrics
 
         column.addView(
-            infoRow(
-                getString(R.string.settings_device),
-                "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} " +
-                    "(API ${Build.VERSION.SDK_INT})",
-            ),
-        )
-        column.addView(
-            infoRow(
-                "Display",
-                "${hdr.widthPx}x${hdr.heightPx} · ${metrics.densityDpi} dpi · " +
-                    hdr.supportedHdrTypes.joinToString("+").ifEmpty { "SDR" },
-            ),
-        )
-        column.addView(
-            infoRow(
-                getString(R.string.spatial_audio),
-                buildString {
-                    append(if (spatial.available) "spatializer available" else "no spatializer")
-                    append(if (spatial.enabled) ", enabled" else ", disabled")
-                    append(if (spatial.headTrackerAvailable) ", head tracker present" else ", no head tracker")
-                    spatial.outputDeviceName?.let { append(", out: $it") }
-                },
+            glassGroupCard(
+                infoItem(
+                    getString(R.string.settings_device),
+                    "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} " +
+                        "(API ${Build.VERSION.SDK_INT})",
+                ),
+                infoItem(
+                    "Display",
+                    "${hdr.widthPx}x${hdr.heightPx} · ${metrics.densityDpi} dpi · " +
+                        hdr.supportedHdrTypes.joinToString("+").ifEmpty { "SDR" },
+                ),
+                infoItem(
+                    getString(R.string.spatial_audio),
+                    buildString {
+                        append(if (spatial.available) "spatializer available" else "no spatializer")
+                        append(if (spatial.enabled) ", enabled" else ", disabled")
+                        append(if (spatial.headTrackerAvailable) ", head tracker present" else ", no head tracker")
+                        spatial.outputDeviceName?.let { append(", out: $it") }
+                    },
+                ),
             ),
         )
     }
@@ -661,25 +683,244 @@ class SettingsActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ rows
 
-    private fun sectionHeader(res: Int): View = TextView(this).apply {
-        text = getString(res)
+    private fun sectionHeader(res: Int, first: Boolean = false): View =
+        sectionHeader(getString(res).uppercase(java.util.Locale.US), first)
+
+    private fun sectionHeader(label: String, first: Boolean = false): View = TextView(this).apply {
+        text = label
         typeface = Typeface.MONOSPACE
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        letterSpacing = 0.03f
+        letterSpacing = 0.06f
         setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_tertiary))
-        setPadding(dp(6), dp(22), 0, dp(8))
+        setPadding(dp(8), dp(if (first) 10 else 22), 0, dp(8))
+    }
+
+    /** Single Liquid Glass card wrapping related rows separated by subtle hairline dividers. */
+    private fun glassGroupCard(vararg items: View): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ContextCompat.getDrawable(this@SettingsActivity, R.drawable.bg_glass_button)
+            setTag(R.id.glass_role, R.id.glass_role_panel)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                bottomMargin = dp(4)
+            }
+        }
+        items.forEachIndexed { index, item ->
+            if (index > 0) {
+                card.addView(
+                    View(this).apply { setBackgroundColor(0x26FFFFFF) },
+                    LinearLayout.LayoutParams(MATCH_PARENT, 1).apply {
+                        marginStart = dp(16)
+                        marginEnd = dp(16)
+                    },
+                )
+            }
+            card.addView(item, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        return card
+    }
+
+    private fun chevronView(): ImageView = ImageView(this).apply {
+        setImageResource(R.drawable.ic_chevron_left)
+        rotation = 180f
+        alpha = 0.48f
+        setColorFilter(ContextCompat.getColor(this@SettingsActivity, R.color.text_primary))
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+            marginStart = dp(10)
+        }
+    }
+
+    private fun rowItem(title: String, subtitle: String?, trailing: View?): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            tag = "settings_row:$title"
+        }
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(
+            TextView(this).apply {
+                text = title
+                typeface = org.spatialplayer.ui.UiTypography.body(this@SettingsActivity)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_primary))
+            },
+            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
+        )
+        trailing?.let { titleRow.addView(it) }
+        if (title.isNotBlank() || trailing != null) row.addView(titleRow)
+
+        subtitle?.let {
+            row.addView(
+                TextView(this).apply {
+                    text = it
+                    typeface = org.spatialplayer.ui.UiTypography.body(this@SettingsActivity)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_tertiary))
+                    setPadding(0, dp(4), 0, 0)
+                },
+            )
+        }
+        return row
+    }
+
+    private fun toggleItem(title: String, subtitle: String?, value: Boolean, onChange: (Boolean) -> Unit): View {
+        val toggle = org.spatialplayer.ui.GlassSwitch(this).apply {
+            isChecked = value
+            contentDescription = title
+        }
+        val row = rowItem(title, subtitle, toggle)
+        row.setOnClickListener { toggle.toggle() }
+        Haptics.attachTo(row)
+        toggle.setOnCheckedChangeListener { _, checked -> onChange(checked) }
+        return row
+    }
+
+    private fun navigationItem(title: String, subtitle: String, onClick: () -> Unit): View {
+        val row = rowItem(title, subtitle, chevronView())
+        row.isClickable = true
+        row.isFocusable = true
+        row.setOnClickListener { onClick() }
+        Haptics.attachTo(row)
+        return row
+    }
+
+    private fun infoItem(title: String, value: String): View = rowItem(title, value, null)
+
+    private fun chipStripView(
+        options: List<Pair<String, String>>,
+        selected: String,
+        bind: (((String) -> Unit) -> Unit)? = null,
+        onSelect: (String) -> Unit,
+    ): View {
+        val equalWidth = options.size <= 3
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            // Generous vertical padding gives pressed/dragged chips room inside HorizontalScrollView
+            // so their top & bottom edges are never clipped during spring expansion.
+            setPadding(dp(2), dp(10), dp(2), dp(8))
+        }
+        val buttons = HashMap<String, TextView>()
+        fun restyle(active: String) {
+            for ((value, view) in buttons) {
+                val isActive = value == active
+                val desiredRole = if (isActive) R.id.glass_role_chip_active else R.id.glass_role_chip
+                view.isSelected = isActive
+                view.setTextColor(if (isActive) 0xFFFFFFFF.toInt() else 0xD4FFFFFF.toInt())
+                if (view.tag != desiredRole || GlassInstaller.material(view) == null) {
+                    view.tag = desiredRole
+                    GlassInstaller.apply(view)
+                }
+            }
+        }
+        options.forEachIndexed { index, (label, value) ->
+            val button = TextView(this).apply {
+                setBackgroundResource(R.drawable.bg_glass_button)
+                text = label
+                typeface = org.spatialplayer.ui.UiTypography.body(this@SettingsActivity)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                gravity = Gravity.CENTER
+                setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_primary))
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    restyle(value)
+                    onSelect(value)
+                }
+            }
+            Haptics.attachTo(button)
+            buttons[value] = button
+            button.maxLines = 1
+            button.minHeight = dp(34)
+            val lp = if (equalWidth) {
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                    if (index < options.lastIndex) rightMargin = dp(8)
+                }
+            } else {
+                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                    rightMargin = dp(8)
+                }
+            }
+            strip.addView(button, lp)
+        }
+        restyle(selected)
+        bind?.invoke(::restyle)
+        if (equalWidth) return strip
+        return android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            clipToPadding = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(36))
+            addView(strip)
+        }
+    }
+
+    private fun sliderItem(
+        title: String,
+        from: Float,
+        to: Float,
+        step: Float,
+        value: Float,
+        reading: (Float) -> String,
+        default: Float? = null,
+        inputScale: Float = 1f,
+        onChange: (Float) -> Unit,
+    ): View {
+        val label = valuePill(reading(value), false)
+        val row = rowItem(title, null, label)
+        val steps = kotlin.math.round((to - from) / step).toInt().coerceAtLeast(1)
+        val bar = org.spatialplayer.ui.GlassSlider(this).apply {
+            progressTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.WHITE)
+            thumbTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.WHITE)
+            max = steps
+            progress = kotlin.math.round((value - from) / step).toInt().coerceIn(0, steps)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val current = from + progress * step
+                    label.text = reading(current)
+                    if (fromUser) onChange(current)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        SliderReading.attach(
+            view = label,
+            current = { (from + bar.progress * step) * inputScale },
+            range = (from * inputScale)..(to * inputScale),
+            step = step * inputScale,
+            format = { reading(it / inputScale) },
+            default = default?.times(inputScale),
+        ) { typed ->
+            val unscaled = typed / inputScale
+            val idx = kotlin.math.round((unscaled - from) / step).toInt().coerceIn(0, steps)
+            val snapped = from + idx * step
+            bar.progress = idx
+            label.text = reading(snapped)
+            onChange(snapped)
+        }
+        row.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+        return row
     }
 
     private fun rowShell(title: String, subtitle: String?, trailing: View?): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(13), dp(16), dp(13))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             background = ContextCompat.getDrawable(this@SettingsActivity, R.drawable.bg_glass_button)
             tag = "settings_row:$title"
             setTag(R.id.glass_role, R.id.glass_role_panel)
         }
         row.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-            bottomMargin = dp(7)
+            bottomMargin = dp(4)
         }
 
         val titleRow = LinearLayout(this).apply {
@@ -690,7 +931,7 @@ class SettingsActivity : AppCompatActivity() {
             TextView(this).apply {
                 text = title
                 typeface = org.spatialplayer.ui.UiTypography.body(this@SettingsActivity)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_primary))
             },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
@@ -731,79 +972,21 @@ class SettingsActivity : AppCompatActivity() {
         bind: (((String)->Unit)->Unit)? = null,
         onSelect: (String) -> Unit,
     ): View {
-        val strip = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(9), 0, 0)
-        }
-        // Segments size to their own labels inside a scroller rather than sharing the width equally.
-        // Equal widths wrapped "Hardware only" onto three lines, which is a worse outcome than a
-        // strip the user can flick.
-        val scroller = android.widget.HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            clipToPadding = false
-            // Same cue as the status chips: a segment dissolving at the edge means "there is more",
-            // where a hard cut looks like the layout ran out of room.
-            isHorizontalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(36))
-            addView(strip)
-        }
-        val buttons = HashMap<String, TextView>()
-
-        // Lives in the same card as the options and is rewritten in place, so the explanation always
-        // describes the option that is actually selected.
         val hintView = hint?.let { provider ->
             TextView(this).apply {
                 text = provider(selected)
                 typeface = org.spatialplayer.ui.UiTypography.body(this@SettingsActivity)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_tertiary))
-                setPadding(0, dp(9), 0, 0)
+                setPadding(0, dp(3), 0, 0)
             }
         }
-
-        fun restyle(active: String) {
-            for ((value, view) in buttons) {
-                view.isSelected = value == active
-                view.setTextColor(if (value == active) 0xFFFFFFFF.toInt() else 0xD4FFFFFF.toInt())
-                view.tag = if (value == active) R.id.glass_role_chip_active else R.id.glass_role_chip
-                GlassInstaller.apply(view)
-            }
+        val chips = chipStripView(options, selected, bind) { value ->
+            hintView?.text = hint?.invoke(value)
+            onSelect(value)
         }
-
-        for ((label, value) in options) {
-            val button = TextView(this).apply {
-                setBackgroundResource(R.drawable.bg_glass_button)
-                text = label
-                typeface = org.spatialplayer.ui.UiTypography.body(this@SettingsActivity)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                gravity = Gravity.CENTER
-                setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_primary))
-                setPadding(dp(14), dp(6), dp(14), dp(6))
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    restyle(value)
-                    hintView?.text = hint?.invoke(value)
-                    onSelect(value)
-                }
-            }
-            Haptics.attachTo(button)
-            buttons[value] = button
-            button.maxLines = 1
-            button.minHeight = dp(34)
-            strip.addView(
-                button,
-                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                    rightMargin = dp(8)
-                },
-            )
-        }
-        restyle(selected)
-        bind?.invoke(::restyle)
-
         return rowShell(title, null, null).apply {
-            addView(scroller)
+            addView(chips)
             hintView?.let { addView(it) }
         }
     }
@@ -880,6 +1063,12 @@ class SettingsActivity : AppCompatActivity() {
         this.text = text
         typeface = Typeface.MONOSPACE
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        gravity = Gravity.CENTER
+        setPadding(dp(9), dp(3), dp(9), dp(3))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(0x1AFFFFFF)
+            cornerRadius = dp(10).toFloat()
+        }
         setTextColor(
             ContextCompat.getColor(
                 this@SettingsActivity,

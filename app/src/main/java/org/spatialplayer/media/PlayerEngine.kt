@@ -69,6 +69,9 @@ class PlayerEngine(
 
         /** Fired whenever [build] replaces the underlying [ExoPlayer] instance. */
         fun onEnginePlayerChanged(player: ExoPlayer) = Unit
+
+        /** Fired when subtitle cues update, for optional Liquid Glass subtitle chips. */
+        fun onEngineCues(cueGroup: androidx.media3.common.text.CueGroup) = Unit
     }
 
     private var trackSelector: DefaultTrackSelector? = null
@@ -166,6 +169,10 @@ class PlayerEngine(
 
     /** Preferred subtitle language tag; null means do not auto-select subtitles. */
     var preferredSubtitleLanguageCode: String? = null
+
+    /** Explicit user "Subtitles: Off" toggle, preserved across player rebuilds for the same item. */
+    var subtitlesDisabled: Boolean = false
+        private set
 
     /**
      * Which *specific* text track the user chose, and which item they chose it on.
@@ -395,7 +402,9 @@ class PlayerEngine(
             .setMaxAudioChannelCount(maxAudioChannelCount)
 
         val subtitleLanguage = preferredSubtitleLanguageCode
-        if (subtitleLanguage != null) {
+        if (subtitlesDisabled) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else if (subtitleLanguage != null) {
             // Ask for this language, and also accept subtitles whose language is undeclared -
             // external sidecars frequently have no language tag at all.
             builder.setPreferredTextLanguage(subtitleLanguage)
@@ -435,6 +444,7 @@ class PlayerEngine(
             subtitleConfigurations = emptyList()
             preferredAudioTrack = null
             preferredTextTrack = null
+            subtitlesDisabled = false
             audioUnderrunCount = 0
         }
         val builder = MediaItem.Builder().setUri(uri)
@@ -640,11 +650,30 @@ class PlayerEngine(
             .build()
     }
 
+    fun setSubtitlesDisabled(disabled: Boolean) {
+        subtitlesDisabled = disabled
+        if (disabled) {
+            preferredSubtitleLanguageCode = null
+            preferredTextTrack = null
+        }
+        val exo = player ?: return
+        val builder = exo.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, disabled)
+        if (disabled) {
+            builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            builder.setPreferredTextLanguage(null)
+            builder.setSelectUndeterminedTextLanguage(false)
+        }
+        exo.trackSelectionParameters = builder.build()
+    }
+
     fun applyPreferredSubtitleLanguage(language: String?) {
         preferredSubtitleLanguageCode = language
+        if (language != null) subtitlesDisabled = false
         val exo = player ?: return
         val builder = exo.trackSelectionParameters.buildUpon()
         if (language != null) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             builder.setPreferredTextLanguage(language)
             builder.setSelectUndeterminedTextLanguage(true)
         } else {
@@ -683,6 +712,7 @@ class PlayerEngine(
      * track in this language".
      */
     fun applyPreferredTextTrack(track: MediaTrack, mediaUri: String?) {
+        subtitlesDisabled = false
         val groupIndex = groupIndexOf(track) ?: return
         preferredTextTrack = TrackIdentity(
             mediaUri = mediaUri.orEmpty(),
@@ -983,6 +1013,10 @@ class PlayerEngine(
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             listener?.onEngineVideoSize(videoSize)
+        }
+
+        override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+            listener?.onEngineCues(cueGroup)
         }
 
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {

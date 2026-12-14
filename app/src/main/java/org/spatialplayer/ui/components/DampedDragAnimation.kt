@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.android.awaitFrame
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -26,6 +27,7 @@ class DampedDragAnimation(
     val visibilityThreshold: Float,
     val initialScale: Float,
     val pressedScale: Float,
+    val pressDelayMs: Long = 0L,
     val onDragCancelled: () -> Unit = {},
     val onDragStarted: DampedDragAnimation.(position: Offset) -> Unit,
     val onDragStopped: DampedDragAnimation.() -> Unit,
@@ -57,6 +59,8 @@ class DampedDragAnimation(
     private val mutatorMutex = MutatorMutex()
 
     private val velocityTracker = VelocityTracker()
+    private var pressDelayJob: Job? = null
+    private var isPressedState = false
     private var releaseJob: Job? = null
     private var velocityJob: Job? = null
 
@@ -76,22 +80,43 @@ class DampedDragAnimation(
         inspectDragGestures(
             onDragStart = { down ->
                 onDragStarted(down.position)
-                press()
+                if (pressDelayMs > 0L) {
+                    pressDelayJob?.cancel()
+                    isPressedState = false
+                    pressDelayJob = animationScope.launch {
+                        delay(pressDelayMs)
+                        press()
+                    }
+                } else {
+                    press()
+                }
             },
             onDragEnd = {
+                pressDelayJob?.cancel()
+                pressDelayJob = null
                 onDragStopped()
                 release()
             },
             onDragCancel = {
+                pressDelayJob?.cancel()
+                pressDelayJob = null
                 onDragCancelled()
                 release()
             }
         ) { change, dragAmount ->
+            if (pressDelayMs > 0L && !isPressedState && (abs(dragAmount.x) > 1.5f || abs(dragAmount.y) > 1.5f)) {
+                pressDelayJob?.cancel()
+                pressDelayJob = null
+                press()
+            }
             onDrag(size, dragAmount)
         }
     }
 
     fun press() {
+        pressDelayJob?.cancel()
+        pressDelayJob = null
+        isPressedState = true
         releaseJob?.cancel()
         releaseJob = null
         velocityTracker.resetTracking()
@@ -103,7 +128,15 @@ class DampedDragAnimation(
     }
 
     fun release() {
+        pressDelayJob?.cancel()
+        pressDelayJob = null
+        val wasPressed = isPressedState
+        isPressedState = false
         releaseJob?.cancel()
+        if (!wasPressed && pressProgressAnimation.value < 0.002f) {
+            releaseJob = null
+            return
+        }
         releaseJob = animationScope.launch {
             awaitFrame()
             if (value != targetValue) {
@@ -134,14 +167,24 @@ class DampedDragAnimation(
     fun animateToValue(value: Float) {
         animationScope.launch {
             mutatorMutex.mutate {
-                press()
                 val targetValue = value.coerceIn(valueRange)
-                launch { valueAnimation.animateTo(targetValue, valueAnimationSpec) }
-                if (velocity != 0f) {
-                    velocityJob?.cancel()
-                    velocityJob = launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
+                if (pressDelayMs > 0L) {
+                    // Programmatic/row-tap toggles glide cleanly without forcing the hold-only
+                    // magnifying-glass expansion animation.
+                    valueAnimation.animateTo(targetValue, valueAnimationSpec) { updateVelocity() }
+                    if (velocity != 0f) {
+                        velocityJob?.cancel()
+                        velocityJob = launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
+                    }
+                } else {
+                    press()
+                    launch { valueAnimation.animateTo(targetValue, valueAnimationSpec) }
+                    if (velocity != 0f) {
+                        velocityJob?.cancel()
+                        velocityJob = launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
+                    }
+                    release()
                 }
-                release()
             }
         }
     }

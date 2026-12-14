@@ -2,18 +2,14 @@ package org.spatialplayer.media
 
 import androidx.media3.common.MimeTypes
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dictionary of what the bundled FFmpeg build can decode.
  *
- * The FFmpeg shared libraries ship inside `nextlib-media3ext` and are compiled with a deliberately
- * narrow decoder set (FFmpeg 6.0 in the 1.9.x line). The authoritative check is always
- * [FfmpegLibrary.supportsFormat], which calls into `avcodec_find_decoder`; the maps below exist so
- * the inspection screen can name the codec and so callers can reason about coverage without a
- * native call.
- *
- * The set that matters most for this player: ac3, eac3, dca (DTS), mlp, truehd. AV1 is absent from
- * this FFmpeg build, so AV1 playback relies on the platform hardware decoder instead.
+ * Native library loading (`libmedia3ext.so`, ~60-70 ms) is pre-warmed asynchronously at app
+ * startup and queried results are cached so opening Settings or Player never stalls the UI thread.
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 object FfmpegCodecs {
@@ -54,10 +50,28 @@ object FfmpegCodecs {
     val AUDIO: List<String> get() = AUDIO_DECODERS.keys.toList()
     val VIDEO: List<String> get() = VIDEO_DECODERS.keys.toList()
 
+    private val warmed = AtomicBoolean(false)
+    private val availabilityCache = ConcurrentHashMap<String, Boolean>()
+    @Volatile private var cachedVersion: String? = null
+
+    /** Loads `libmedia3ext.so` on a background daemon thread so UI screens never stall. */
+    fun warmUpAsync() {
+        if (!warmed.compareAndSet(false, true)) return
+        Thread({
+            isAvailable(MimeTypes.AUDIO_TRUEHD)
+            version()
+        }, "ffmpeg-warmup").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     /** True when the bundled FFmpeg build actually contains a decoder for [mime]. */
-    fun isAvailable(mime: String): Boolean = runCatching {
-        FfmpegLibrary.isAvailable() && FfmpegLibrary.supportsFormat(mime)
-    }.getOrDefault(false)
+    fun isAvailable(mime: String): Boolean = availabilityCache.getOrPut(mime) {
+        runCatching {
+            FfmpegLibrary.isAvailable() && FfmpegLibrary.supportsFormat(mime)
+        }.getOrDefault(false)
+    }
 
     /** FFmpeg decoder name for [mime], or null when FFmpeg does not handle it. */
     fun decoderName(mime: String?): String? {
@@ -67,9 +81,12 @@ object FfmpegCodecs {
 
     /** Version string reported by the bundled FFmpeg, or "unavailable". */
     fun version(): String {
+        cachedVersion?.let { return it }
         val reported: String? = runCatching {
             if (FfmpegLibrary.isAvailable()) FfmpegLibrary.getVersion() else null
         }.getOrNull()
-        return reported ?: "unavailable"
+        val resolved = reported ?: "unavailable"
+        cachedVersion = resolved
+        return resolved
     }
 }

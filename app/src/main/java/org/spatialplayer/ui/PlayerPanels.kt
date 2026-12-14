@@ -189,7 +189,93 @@ internal class PlayerPanels(
         sheet.setChoices(InspectorSheet.Panel.AUDIO, choices)
     }
 
-    fun populateSubtitlePanel(mediaTracks: MediaTracks, subtitleVisibleCount: Int, subtitleSizeSp: Float, subtitlePositionFraction: Float) {
+    fun populateHeadTrackingPanel(state: org.spatialplayer.media.HeadTrackingController.State) {
+        val choices = ArrayList<InspectorSheet.Choice>(6)
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.HEAD_TRACKING,
+            value = "ht_recenter",
+            title = "Recenter now",
+            subtitle = String.format(
+                Locale.US,
+                "Anchor center to current head pose (yaw %+.0f° · pitch %+.0f°)",
+                state.relativeYawDeg,
+                state.relativePitchDeg,
+            ),
+            selected = false,
+            enabled = state.sensorAvailable || state.spatialHeadTrackerAvailable || state.rootActive,
+            section = "Arbitrary center",
+        )
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.HEAD_TRACKING,
+            value = "ht_mode_${SettingsStore.HT_CENTER_LOCKED}",
+            title = "Locked center",
+            subtitle = "Keep soundstage glued to the anchored center (disables 6 s auto-recenter · root)",
+            selected = state.mode == org.spatialplayer.media.HeadTrackingController.Mode.LOCKED,
+            enabled = true,
+            section = "Tracking mode",
+        )
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.HEAD_TRACKING,
+            value = "ht_mode_${SettingsStore.HT_CENTER_FOLLOW}",
+            title = "Follow head",
+            subtitle = String.format(
+                Locale.US,
+                "Smoothly drift center toward your head at %.0f°/s (root)",
+                state.followDegPerSec,
+            ),
+            selected = state.mode == org.spatialplayer.media.HeadTrackingController.Mode.FOLLOW,
+            enabled = true,
+        )
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.HEAD_TRACKING,
+            value = "ht_mode_${SettingsStore.HT_CENTER_SYSTEM}",
+            title = "System default",
+            subtitle = "Android / headset default (auto-recenters after ~6 s stillness)",
+            selected = state.mode == org.spatialplayer.media.HeadTrackingController.Mode.SYSTEM,
+            enabled = true,
+        )
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.HEAD_TRACKING,
+            value = state.followDegPerSec.toString(),
+            title = "Follow speed (°/s)",
+            subtitle = "How fast the center follows when Follow head is active",
+            range = SettingsStore.MIN_HT_FOLLOW_DPS..SettingsStore.MAX_HT_FOLLOW_DPS,
+            stepSize = 1f,
+            defaultValue = SettingsStore.DEFAULT_HT_FOLLOW_DPS,
+            section = "Follow rate",
+        )
+        val statusText = buildString {
+            append(
+                when {
+                    state.sensorAvailable -> "Live head pose streaming"
+                    state.spatialHeadTrackerAvailable -> "Head tracker ready (play audio to stream pose)"
+                    else -> "No head-tracking headset detected"
+                },
+            )
+            append(" · ")
+            append(state.transport)
+            state.rootError?.let { append(" · ").append(it) }
+        }
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.HEAD_TRACKING,
+            value = "ht_status_header",
+            title = "Status",
+            subtitle = statusText,
+            selected = false,
+            enabled = false,
+            section = "Diagnostics",
+        )
+        inspectorSheet.setChoices(InspectorSheet.Panel.HEAD_TRACKING, choices)
+    }
+
+    fun populateSubtitlePanel(
+        mediaTracks: MediaTracks,
+        subtitleVisibleCount: Int,
+        subtitleSizeSp: Float,
+        subtitlePositionFraction: Float,
+        glassBackground: Boolean = false,
+        subtitlesDisabled: Boolean = false,
+    ) {
         val sheet = inspectorSheet
         val choices = ArrayList<InspectorSheet.Choice>()
 
@@ -200,7 +286,7 @@ internal class PlayerPanels(
             value = SUBTITLE_OFF,
             title = getString(R.string.subtitle_off),
             subtitle = null,
-            selected = textTracks.none { it.selected },
+            selected = subtitlesDisabled || textTracks.none { it.selected },
             enabled = true,
             section = "Tracks",
         )
@@ -239,7 +325,7 @@ internal class PlayerPanels(
                 value = "$VALUE_TEXT_PREFIX${track.id}",
                 title = track.label,
                 subtitle = track.detail,
-                selected = track.selected,
+                selected = !subtitlesDisabled && track.selected,
                 enabled = track.supported,
             )
         }
@@ -288,6 +374,15 @@ internal class PlayerPanels(
             range = 0f..45f,
             stepSize = 1f,
             defaultValue = SettingsStore.DEFAULT_SUBTITLE_POSITION * 100f,
+            section = null,
+        )
+        choices += InspectorSheet.Choice(
+            panel = InspectorSheet.Panel.SUBTITLES,
+            value = if (glassBackground) "subtitle_glass_off" else "subtitle_glass_on",
+            title = "Liquid Glass background",
+            subtitle = if (glassBackground) "On · refracting glass chip behind subtitle text" else "Off · standard transparent subtitle rendering",
+            selected = glassBackground,
+            enabled = true,
             section = null,
         )
 

@@ -27,8 +27,8 @@ class OverflowSheet(private val context: Context) {
         val pane=panel as? GlassSheetLayout ?: return null
         window.setOnDismissListener(null);window.setOnCancelListener(null)
         pane.animate().setListener(null).cancel()
-        (pane.getTag(org.spatialplayer.R.id.sheet_height_animation) as? android.animation.ValueAnimator)?.cancel()
         pane.alpha = 1f
+        pane.translationY = 0f
         dialog=null;panel=null
         return SheetWindow(window,pane)
     }
@@ -39,9 +39,11 @@ class OverflowSheet(private val context: Context) {
             return
         }
         val d = reuse?.dialog ?: GlassSheetDialog(context)
-        val layout = reuse?.panel ?: GlassSheetLayout(context, "Playback controls", {d.dismiss()})
-        layout.configureHeader("Playback controls",{d.dismiss()},null)
-        d.navigateBack={d.dismiss()}
+        lateinit var layout: GlassSheetLayout
+        val closeAnimated = { GlassTheme.dismissSheet(d, layout) }
+        layout = reuse?.panel ?: GlassSheetLayout(context, "Playback controls", closeAnimated)
+        layout.configureHeader("Playback controls", closeAnimated, null)
+        d.navigateBack = closeAnimated
         panel = layout
         layout.replaceContent(true) { column ->
         actions.forEachIndexed { index, action ->

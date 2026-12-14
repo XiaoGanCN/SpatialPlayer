@@ -39,37 +39,40 @@ class InteractiveHighlight(
     val pressProgress: Float get() = pressProgressAnimation.value
     val offset: Offset get() = positionAnimation.value - startPosition
 
-    private val shader =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            RuntimeShader(
-                """
-uniform float2 size;
-layout(color) uniform half4 color;
-uniform float radius;
-uniform float2 position;
+    // Lazily compiled on first actual press so opening sheets/screens with 10-20 buttons
+    // never stalls the UI thread compiling unused AGSL RuntimeShaders.
+    private var shader: RuntimeShader? = null
+    private var shaderBrush: ShaderBrush? = null
+    private var shaderInitialized = false
 
-half4 main(float2 coord) {
-    float dist = distance(coord, position);
-    float intensity = 1.0 - smoothstep(radius * 0.5, radius, dist);
-    return color * intensity;
-}"""
-            )
-        } else {
-            null
+    private fun ensureShader(): Pair<RuntimeShader, ShaderBrush>? {
+        if (!shaderInitialized) {
+            shaderInitialized = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val sh = runCatching { RuntimeShader(HIGHLIGHT_AGSL) }.getOrNull()
+                if (sh != null) {
+                    shader = sh
+                    shaderBrush = ShaderBrush(sh)
+                }
+            }
         }
-
-    private val shaderBrush = shader?.let { ShaderBrush(it) }
+        val sh = shader ?: return null
+        val br = shaderBrush ?: return null
+        return sh to br
+    }
 
     val modifier: Modifier =
         Modifier.drawWithContent {
             val progress = pressProgressAnimation.value
             if (progress > 0f) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null && shaderBrush != null) {
+                val pair = ensureShader()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && pair != null) {
+                    val (sh, br) = pair
                     drawRect(
                         Color.White.copy(0.08f * progress),
                         blendMode = BlendMode.Plus
                     )
-                    shader.apply {
+                    sh.apply {
                         val position = position(size, positionAnimation.value)
                         setFloatUniform("size", size.width, size.height)
                         setColorUniform("color", Color.White.copy(0.15f * progress).toArgb())
@@ -81,7 +84,7 @@ half4 main(float2 coord) {
                         )
                     }
                     drawRect(
-                        shaderBrush,
+                        br,
                         blendMode = BlendMode.Plus
                     )
                 } else {
@@ -95,25 +98,44 @@ half4 main(float2 coord) {
             drawContent()
         }
 
-    fun pressAt(position:Offset) {
-        startPosition=position
+    fun pressAt(position: Offset) {
+        startPosition = position
         animationScope.launch {
-            launch {pressProgressAnimation.animateTo(1f,pressProgressAnimationSpec)}
-            launch {positionAnimation.snapTo(position)}
+            launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
+            launch { positionAnimation.snapTo(position) }
         }
     }
+
     fun release() {
         animationScope.launch {
-            launch {pressProgressAnimation.animateTo(0f,pressProgressAnimationSpec)}
-            launch {positionAnimation.animateTo(startPosition,positionAnimationSpec)}
+            launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
+            launch { positionAnimation.animateTo(startPosition, positionAnimationSpec) }
         }
     }
-    fun moveTo(position:Offset) {animationScope.launch {positionAnimation.snapTo(position)}}
+
+    fun moveTo(position: Offset) {
+        animationScope.launch { positionAnimation.snapTo(position) }
+    }
+
     val gestureModifier: Modifier = Modifier.pointerInput(animationScope) {
         inspectDragGestures(
-            onDragStart={pressAt(it.position)},
-            onDragEnd={release()},
-            onDragCancel={release()}
-        ) { change,_->moveTo(change.position) }
+            onDragStart = { pressAt(it.position) },
+            onDragEnd = { release() },
+            onDragCancel = { release() }
+        ) { change, _ -> moveTo(change.position) }
+    }
+
+    private companion object {
+        const val HIGHLIGHT_AGSL = """
+uniform float2 size;
+layout(color) uniform half4 color;
+uniform float radius;
+uniform float2 position;
+
+half4 main(float2 coord) {
+    float dist = distance(coord, position);
+    float intensity = 1.0 - smoothstep(radius * 0.5, radius, dist);
+    return color * intensity;
+}"""
     }
 }

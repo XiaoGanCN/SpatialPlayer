@@ -33,7 +33,44 @@ class AmbientGlowView @JvmOverloads constructor(
     defStyleAttr: Int = 0,
 ) : View(context, attrs, defStyleAttr) {
 
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+    private val ditherShader: android.graphics.RuntimeShader? = runCatching {
+        android.graphics.RuntimeShader(
+            """
+            uniform float2 fromPt;
+            uniform float2 toPt;
+            uniform half4 nearColor;
+
+            // Triangular PDF Interleaved Gradient Noise (TPDF IGN) eliminates 8-bit OLED banding
+            // and variance stepping across dark-to-black fades while keeping pure black untouched.
+            float ign(float2 p) {
+                return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715))));
+            }
+
+            float tpdf(float2 p) {
+                return ign(p) + ign(p + float2(17.0, 31.0)) - 1.0;
+            }
+
+            half4 main(float2 coord) {
+                float2 d = toPt - fromPt;
+                float lenSq = max(dot(d, d), 1.0);
+                float t = clamp(dot(coord - fromPt, d) / lenSq, 0.0, 1.0);
+                // Smooth perceptual falloff instead of a hard linear cutoff.
+                float eased = 1.0 - smoothstep(0.0, 1.0, t);
+                eased *= eased;
+                float a = float(nearColor.a) * eased;
+                if (a <= 0.0005) return half4(0.0);
+                float tailMask = smoothstep(0.0, 0.006, a);
+                float3 chMask = smoothstep(0.0, 0.03, float3(nearColor.rgb)) * tailMask;
+                float dither = tpdf(coord) * (2.0 / 255.0);
+                float3 premul = float3(nearColor.rgb) * a;
+                float3 rgb = clamp(premul + dither * chMask, 0.0, 1.0);
+                float outA = clamp(max(a + dither * tailMask, max(rgb.r, max(rgb.g, rgb.b))), 0.0, 1.0);
+                return half4(half3(rgb), half(outA));
+            }
+            """.trimIndent(),
+        )
+    }.getOrNull()
 
     /** The rectangle actually occupied by the picture, in this view's coordinates. */
     private var videoRect: Rect? = null
@@ -110,16 +147,32 @@ class AmbientGlowView @JvmOverloads constructor(
      */
     internal fun videoRectForTest(): Rect? = videoRect?.let { Rect(it) }
 
+    private fun hasVisibleBands(): Boolean {
+        val rect = videoRect ?: return false
+        if (rect.isEmpty || width <= 0 || height <= 0) return false
+        return rect.top > 0 || rect.bottom < height || rect.left > 0 || rect.right < width
+    }
+
+    private fun colorsClose(a: Int, b: Int): Boolean {
+        return kotlin.math.abs(Color.red(a) - Color.red(b)) <= 3 &&
+            kotlin.math.abs(Color.green(a) - Color.green(b)) <= 3 &&
+            kotlin.math.abs(Color.blue(a) - Color.blue(b)) <= 3 &&
+            kotlin.math.abs(Color.alpha(a) - Color.alpha(b)) <= 3
+    }
+
     /** New edge samples. Colours are blended over [DURATION_MS] so the wash drifts. */
     fun setEdgeColors(top: Int, bottom: Int, left: Int, right: Int) {
         if (!glowEnabled) return
         colorUpdates++
-        if (top == topColor && bottom == bottomColor && left == leftColor && right == rightColor) return
+        if (colorsClose(top, topColor) && colorsClose(bottom, bottomColor) &&
+            colorsClose(left, leftColor) && colorsClose(right, rightColor)
+        ) return
         topColor = top
         bottomColor = bottom
         leftColor = left
         rightColor = right
-        if (!isShown || windowVisibility != VISIBLE) {
+        if (!isShown || windowVisibility != VISIBLE || !hasVisibleBands()) {
+            colorAnimator.cancel()
             animatedTop = top
             animatedBottom = bottom
             animatedLeft = left
@@ -229,23 +282,33 @@ class AmbientGlowView @JvmOverloads constructor(
         if (fromY == toY) return
         val effectiveAlpha = alpha * Color.alpha(nearColor) / 255
         if (effectiveAlpha <= 0) return
-        val near = withAlpha(nearColor, effectiveAlpha)
-        val far = Color.TRANSPARENT
 
-        val shader = if (horizontal) {
-            LinearGradient(
-                0f, fromY, 0f, toY,
-                near, far,
-                Shader.TileMode.CLAMP,
+        val agsl = ditherShader
+        if (canvas.isHardwareAccelerated && agsl != null) {
+            if (horizontal) {
+                agsl.setFloatUniform("fromPt", 0f, fromY)
+                agsl.setFloatUniform("toPt", 0f, toY)
+            } else {
+                agsl.setFloatUniform("fromPt", fromY, 0f)
+                agsl.setFloatUniform("toPt", toY, 0f)
+            }
+            agsl.setFloatUniform(
+                "nearColor",
+                Color.red(nearColor) / 255f,
+                Color.green(nearColor) / 255f,
+                Color.blue(nearColor) / 255f,
+                effectiveAlpha / 255f,
             )
+            paint.shader = agsl
         } else {
-            LinearGradient(
-                fromY, 0f, toY, 0f,
-                near, far,
-                Shader.TileMode.CLAMP,
-            )
+            val near = withAlpha(nearColor, effectiveAlpha)
+            val far = Color.TRANSPARENT
+            paint.shader = if (horizontal) {
+                LinearGradient(0f, fromY, 0f, toY, near, far, Shader.TileMode.CLAMP)
+            } else {
+                LinearGradient(fromY, 0f, toY, 0f, near, far, Shader.TileMode.CLAMP)
+            }
         }
-        paint.shader = shader
         if (horizontal) {
             val top = minOf(fromY, toY)
             val bottom = maxOf(fromY, toY)

@@ -298,6 +298,8 @@ class MainActivity : AppCompatActivity() {
         )
         setUpLibraryDisclosure(restoredSource)
         binding.fileList.layoutManager = LinearLayoutManager(this)
+        binding.fileList.setHasFixedSize(true)
+        binding.fileList.setItemViewCacheSize(12)
         binding.fileList.adapter = adapter
         binding.fileList.itemAnimator = null
         binding.listTopFade.sourceView = binding.fileList
@@ -321,7 +323,6 @@ class MainActivity : AppCompatActivity() {
      */
     private fun installGlass() {
         binding.buttonSettings.tag = R.id.glass_role_button
-        binding.buttonSpatialStatus.tag = R.id.glass_role_button
         binding.buttonRefresh.tag = R.id.glass_role_button
         binding.buttonOpenFile.tag = R.id.glass_role_button_active
         binding.buttonPoweramp.tag = if (folded == Fold.POWERAMP) R.id.glass_role_button_active else R.id.glass_role_button
@@ -503,7 +504,8 @@ class MainActivity : AppCompatActivity() {
         binding.buttonPoweramp.tag = if (folded == Fold.POWERAMP) R.id.glass_role_button_active else R.id.glass_role_button
         GlassInstaller.apply(binding.actionBar)
         binding.buttonRefresh.visibility = if (folded == Fold.NONE) View.INVISIBLE else View.VISIBLE
-        adapter.submit(visibleEntries())
+        val visible = visibleEntries()
+        adapter.submit(visible)
         binding.libraryBody.apply {
             visibility = if (folded == Fold.NONE) View.GONE else View.VISIBLE
             alpha = 1f
@@ -515,8 +517,8 @@ class MainActivity : AppCompatActivity() {
             binding.fileList.alpha = 0.45f
             binding.fileList.animate().alpha(1f).setDuration(180L).start()
         }
-        updateEmptyState()
-        updateLibrarySummary()
+        updateEmptyState(visible)
+        updateLibrarySummary(visible)
     }
 
     private fun publish(list: List<FileEntry>) {
@@ -526,16 +528,17 @@ class MainActivity : AppCompatActivity() {
         for (entry in list) {
             if (seen.add(entry.uri.toString())) entries += entry
         }
-        adapter.submit(visibleEntries())
+        val visible = visibleEntries()
+        adapter.submit(visible)
         setScanning(false)
-        updateEmptyState()
+        updateEmptyState(visible)
         updateCapabilityLine()
-        updateLibrarySummary()
+        updateLibrarySummary(visible)
     }
 
     /** Count only the selected media source. */
-    private fun updateLibrarySummary() {
-        val count = visibleEntries().size
+    private fun updateLibrarySummary(visible: List<FileEntry> = visibleEntries()) {
+        val count = visible.size
         binding.headerSubtitle.visibility = View.GONE
         binding.collectionSummary.text = if (count == 0) getString(R.string.library_empty)
             else "$count ${if (folded == Fold.POWERAMP) "songs" else "videos"}"
@@ -557,8 +560,8 @@ class MainActivity : AppCompatActivity() {
         binding.scanProgress.visibility = if (scanning) View.VISIBLE else View.INVISIBLE
     }
 
-    private fun updateEmptyState() {
-        val empty = visibleEntries().isEmpty()
+    private fun updateEmptyState(visible: List<FileEntry> = visibleEntries()) {
+        val empty = visible.isEmpty()
         binding.emptyState.visibility = if (empty) View.VISIBLE else View.GONE
         binding.fileList.visibility = if (empty) View.GONE else View.VISIBLE
     }
@@ -584,7 +587,10 @@ class MainActivity : AppCompatActivity() {
         if (activeDialog?.isShowing == true) return
         val spatial = DeviceCapabilities.spatialSnapshot(this)
         val dialog = android.app.Dialog(this, R.style.Theme_SpatialPlayer_Glass)
-        val panel = org.spatialplayer.ui.GlassSheetLayout(this, "Audio output", { dialog.dismiss() })
+        lateinit var panel: org.spatialplayer.ui.GlassSheetLayout
+        panel = org.spatialplayer.ui.GlassSheetLayout(this, "Audio output", {
+            org.spatialplayer.ui.GlassTheme.dismissSheet(dialog, panel)
+        })
         val details = listOf(
             "Spatial audio" to if (spatial.available) "Available" else "Unavailable",
             "System spatializer" to if (spatial.enabled) "Enabled" else "Off",

@@ -74,7 +74,7 @@ object UiStateProbe {
             val glass = org.spatialplayer.ui.GlassInstaller.material(view)
             if(intent.getBooleanExtra("redraw_fade",false) && view is org.spatialplayer.ui.TopFadeBlurView)view.invalidate()
             if (intent.getBooleanExtra("refresh_glass", false) && glass != null) view.invalidate()
-            if ((intent.getBooleanExtra("include_text",false) && view is android.widget.TextView) || view is org.spatialplayer.ui.TopFadeBlurView || glass != null || view is org.spatialplayer.ui.GlassSlider || view is org.spatialplayer.ui.GlassSwitch || view is android.widget.ScrollView) {
+            if ((intent.getBooleanExtra("include_text",false) && view is android.widget.TextView) || (view.tag as? String)?.startsWith("settings_row:") == true || view is org.spatialplayer.ui.TopFadeBlurView || glass != null || view is org.spatialplayer.ui.GlassSlider || view is org.spatialplayer.ui.GlassSwitch || view is android.widget.ScrollView) {
                 val position = IntArray(2); view.getLocationOnScreen(position)
                 nodes.put(JSONObject().put("path", path).put("kind", view.javaClass.simpleName)
                     .put("identity",System.identityHashCode(view))

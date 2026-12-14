@@ -84,6 +84,7 @@ fun LiquidToggle(
             visibilityThreshold = 0.001f,
             initialScale = 1f,
             pressedScale = 1.5f,
+            pressDelayMs = 120L,
             onDragStarted = { externalChange = false },
             onDragCancelled = { externalChange = false; fraction = if (liveSelected()) 1f else 0f; didDrag = false },
             onDragStopped = {

@@ -174,6 +174,37 @@ class SettingsStore(context: Context) {
             if (clamped != audioPreGainDb) prefs.edit().putFloat(KEY_AUDIO_PRE_GAIN_DB, clamped).apply()
         }
 
+    /** Optional Liquid Glass chip background behind text subtitles (off by default). */
+    var subtitleGlassBackground: Boolean
+        get() = prefs.getBoolean(KEY_SUBTITLE_GLASS, false)
+        set(value) {
+            if (value != subtitleGlassBackground) prefs.edit().putBoolean(KEY_SUBTITLE_GLASS, value).apply()
+        }
+
+    /** Head-tracking arbitrary center mode: SYSTEM, LOCKED, or FOLLOW. */
+    var headTrackingCenterMode: String
+        get() = prefs.getString(KEY_HT_CENTER_MODE, null) ?: HT_CENTER_SYSTEM
+        set(value) {
+            val normalized = when (value) {
+                HT_CENTER_LOCKED, HT_CENTER_FOLLOW, HT_CENTER_SYSTEM -> value
+                else -> HT_CENTER_SYSTEM
+            }
+            if (normalized != headTrackingCenterMode) {
+                prefs.edit().putString(KEY_HT_CENTER_MODE, normalized).apply()
+            }
+        }
+
+    /** Angular follow speed in degrees/sec for [HT_CENTER_FOLLOW]. */
+    var headTrackingFollowDegPerSec: Float
+        get() = prefs.getFloat(KEY_HT_FOLLOW_DPS, DEFAULT_HT_FOLLOW_DPS)
+            .coerceIn(MIN_HT_FOLLOW_DPS, MAX_HT_FOLLOW_DPS)
+        set(value) {
+            val clamped = value.coerceIn(MIN_HT_FOLLOW_DPS, MAX_HT_FOLLOW_DPS)
+            if (clamped != headTrackingFollowDegPerSec) {
+                prefs.edit().putFloat(KEY_HT_FOLLOW_DPS, clamped).apply()
+            }
+        }
+
     companion object {
         const val FILE = "spatial_player"
 
@@ -199,6 +230,17 @@ class SettingsStore(context: Context) {
         const val KEY_BACKGROUND_VIDEO = "background_video"
 
         const val KEY_AUDIO_PRE_GAIN_DB = "audio_pre_gain_db"
+        const val KEY_SUBTITLE_GLASS = "subtitle_glass_background"
+        const val KEY_HT_CENTER_MODE = "head_tracking_center_mode"
+        const val KEY_HT_FOLLOW_DPS = "head_tracking_follow_dps"
+
+        const val HT_CENTER_SYSTEM = "SYSTEM"
+        const val HT_CENTER_LOCKED = "LOCKED"
+        const val HT_CENTER_FOLLOW = "FOLLOW"
+
+        const val DEFAULT_HT_FOLLOW_DPS = 10f
+        const val MIN_HT_FOLLOW_DPS = 2f
+        const val MAX_HT_FOLLOW_DPS = 45f
 
         const val DEFAULT_AUDIO_PRE_GAIN_DB = 0f
         const val MIN_AUDIO_PRE_GAIN_DB = -12f

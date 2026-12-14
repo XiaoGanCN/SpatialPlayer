@@ -26,41 +26,56 @@ internal class VideoGlassBackdrop(private val owner: View) {
                 front = null; previousFront = null; buffers.fill(null)
             }
         }
-    val hasFrame: Boolean get() = front != null && frameWidth > 0 && frameHeight > 0 && source!=null
-    var ambientColors: ((Int,Int,Int,Int)->Unit)?=null
-    private var sourceFrameRate=30f
-    private var rateSampleAt=0L
-    private var rateSampleFrames=0L
-    fun observeFrameRate(declared:Float,rendered:Long) {
-        val now=android.os.SystemClock.elapsedRealtime()
-        if(declared.isFinite() && declared>0) {
-            sourceFrameRate=declared
-            rateSampleAt=now;rateSampleFrames=rendered
-        } else if(rateSampleAt==0L || rendered<rateSampleFrames) {
-            rateSampleAt=now;rateSampleFrames=rendered
-        } else if(now-rateSampleAt>=750L) {
-            val frames=rendered-rateSampleFrames
+    val hasFrame: Boolean get() = front != null && frameWidth > 0 && frameHeight > 0 && source != null
+    var ambientColors: ((Int, Int, Int, Int) -> Unit)? = null
+        set(value) {
+            val wasNull = field == null
+            field = value
+            if (value != null && running && (idlePaused || wasNull)) {
+                if (wasNull) lastAmbientRequest = 0L
+                idlePaused = false
+                choreographer.removeFrameCallback(tick)
+                choreographer.postFrameCallback(tick)
+            }
+        }
+    private var sourceFrameRate = 30f
+    private var rateSampleAt = 0L
+    private var rateSampleFrames = 0L
+
+    fun observeFrameRate(declared: Float, rendered: Long) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (declared.isFinite() && declared > 0) {
+            sourceFrameRate = declared
+            rateSampleAt = now; rateSampleFrames = rendered
+        } else if (rateSampleAt == 0L || rendered < rateSampleFrames) {
+            rateSampleAt = now; rateSampleFrames = rendered
+        } else if (now - rateSampleAt >= 750L) {
+            val frames = rendered - rateSampleFrames
             // Matroska often omits Format.frameRate. Use observed hardware output cadence.
-            if(frames>=4)sourceFrameRate=(frames*1000f/(now-rateSampleAt)).coerceIn(1f,120f)
-            rateSampleAt=now;rateSampleFrames=rendered
+            if (frames >= 4) sourceFrameRate = (frames * 1000f / (now - rateSampleAt)).coerceIn(1f, 120f)
+            rateSampleAt = now; rateSampleFrames = rendered
         }
     }
-    private var lastUiRequest=0L
-    @Volatile private var lastAmbient=0L
+
+    private var lastUiRequest = 0L
+    @Volatile private var lastAmbient = 0L
     @Volatile private var lastCopyResult = -1
-    internal fun debugState() = "running=$running inFlight=$inFlight frame=${frameWidth}x$frameHeight source=${source?.width}x${source?.height} valid=${source?.holder?.surface?.isValid} shown=${source?.isShown} window=${owner.windowVisibility} panes=${GlassBackdrop.hasVisiblePanes(owner)} copyMs=$copyLatencyMs sourceFps=$sourceFrameRate result=$lastCopyResult"
+    private var idlePaused = false
+
+    internal fun debugState() =
+        "running=$running inFlight=$inFlight frame=${frameWidth}x$frameHeight source=${source?.width}x${source?.height} valid=${source?.holder?.surface?.isValid} shown=${source?.isShown} window=${owner.windowVisibility} panes=${GlassBackdrop.hasVisiblePanes(owner)} copyMs=$copyLatencyMs sourceFps=$sourceFrameRate result=$lastCopyResult"
+
     @Volatile private var generation = 0
-    private var waitingForFormat=false
-    private val lastGeometry=RectF()
+    private var waitingForFormat = false
+    private val lastGeometry = RectF()
+
     fun setFrameSize(width: Int, height: Int) {
-        // Codec rebuilds briefly report UNKNOWN. Retain the last SDR preview for this surface;
-        // new sources still clear it, and copy() waits for a valid surface/positive dimensions.
-        if(width<=0 || height<=0) {
-            if(!waitingForFormat)generation++
-            waitingForFormat=true
+        if (width <= 0 || height <= 0) {
+            if (!waitingForFormat) generation++
+            waitingForFormat = true
             return
         }
-        waitingForFormat=false
+        waitingForFormat = false
         if (frameWidth == width && frameHeight == height) return
         frameWidth = width; frameHeight = height
         generation++
@@ -68,34 +83,38 @@ internal class VideoGlassBackdrop(private val owner: View) {
             front = null; previousFront = null; buffers.fill(null)
         }
     }
+
     private var frameWidth = 0
     private var frameHeight = 0
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bufferLock = Any()
     @Volatile private var running = false
-    private val pending=java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Bitmap,Boolean>())
+    private val pending = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Bitmap, Boolean>())
     private val inFlight get() = synchronized(bufferLock) { pending.isNotEmpty() }
-    private var requestedSerial=0L
-    private var displayedSerial=0L
-    private var previousFront:Bitmap?=null
+    private var requestedSerial = 0L
+    private var displayedSerial = 0L
+    private var previousFront: Bitmap? = null
     @Volatile private var front: Bitmap? = null
     private var comparing: Bitmap? = null
     private val buffers = arrayOfNulls<Bitmap>(6)
-    private var bufferIndex=0
-    private var copyLatencyMs=0L
+    private var ambientBuffer: Bitmap? = null
+    private var ambientInFlight = false
+    private var bufferIndex = 0
+    private var copyLatencyMs = 0L
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val srcRect = Rect()
     private val sourcePosition = IntArray(2)
     private val ownerPosition = IntArray(2)
     private val destination = RectF()
-    private val geometryPosition=IntArray(2)
-    private var geometryX=Int.MIN_VALUE
-    private var geometryY=Int.MIN_VALUE
-    private var geometryWidth=0
-    private var geometryHeight=0
-    private var geometryScaleX=0f
-    private var geometryScaleY=0f
+    private val geometryPosition = IntArray(2)
+    private var geometryX = Int.MIN_VALUE
+    private var geometryY = Int.MIN_VALUE
+    private var geometryWidth = 0
+    private var geometryHeight = 0
+    private var geometryScaleX = 0f
+    private var geometryScaleY = 0f
     private val scaleOut = FloatArray(2)
+
     private fun effectiveScale(view: View) {
         var sx = 1f
         var sy = 1f
@@ -108,56 +127,107 @@ internal class VideoGlassBackdrop(private val owner: View) {
         scaleOut[0] = sx
         scaleOut[1] = sy
     }
-    fun geometryChanged():Boolean {
-        val view=source ?: return false
+
+    fun geometryChanged(): Boolean {
+        val view = source ?: return false
         view.getLocationOnScreen(geometryPosition)
         effectiveScale(view)
         val sx = scaleOut[0]
         val sy = scaleOut[1]
-        val changed=geometryX!=geometryPosition[0] || geometryY!=geometryPosition[1] ||
-            geometryWidth!=view.width || geometryHeight!=view.height || geometryScaleX!=sx || geometryScaleY!=sy
-        geometryX=geometryPosition[0];geometryY=geometryPosition[1]
-        geometryWidth=view.width;geometryHeight=view.height;geometryScaleX=sx;geometryScaleY=sy
+        val changed = geometryX != geometryPosition[0] || geometryY != geometryPosition[1] ||
+            geometryWidth != view.width || geometryHeight != view.height || geometryScaleX != sx || geometryScaleY != sy
+        geometryX = geometryPosition[0]; geometryY = geometryPosition[1]
+        geometryWidth = view.width; geometryHeight = view.height; geometryScaleX = sx; geometryScaleY = sy
+        if ((!waitingForFormat && view.holder.surface.isValid) || lastGeometry.isEmpty) {
+            lastGeometry.set(
+                geometryX.toFloat(),
+                geometryY.toFloat(),
+                geometryX + geometryWidth * sx,
+                geometryY + geometryHeight * sy,
+            )
+        }
         return changed
     }
+
     private val choreographer = Choreographer.getInstance()
     private var lastAmbientRequest = 0L
     private val tick = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if(!running)return
-            val visible=owner.windowVisibility==View.VISIBLE
-            val panes=visible && GlassBackdrop.hasVisiblePanes(owner)
-            // Up to two opportunities per source frame, while controls still animate at display rate.
-            // This avoids redundant HDR readbacks overwhelming the GPU on a 24fps film at 120Hz.
-            val interval=if(sourceFrameRate>0) (1_000_000_000.0/(sourceFrameRate*2).coerceIn(30f,120f)).toLong()-500_000L else 0L
-            if(panes && frameTimeNanos-lastUiRequest>=interval) {
-                copy();lastUiRequest=frameTimeNanos;lastAmbientRequest=frameTimeNanos
-            } else if(!panes && visible && ambientColors!=null && frameTimeNanos-lastAmbientRequest>900_000_000L) {
-                copy();lastAmbientRequest=frameTimeNanos
+            if (!running) return
+            val visible = owner.windowVisibility == View.VISIBLE
+            val panes = visible && GlassBackdrop.hasVisiblePanes(owner)
+            // Sample at up to 1.5x source frame rate capped at 60 Hz (never oversampling 60fps
+            // video at 120 Hz), keeping live glass motion smooth while halving GPU readback contention.
+            val targetHz = if (sourceFrameRate > 0f) (sourceFrameRate * 1.5f).coerceIn(30f, 60f) else 60f
+            val interval = (1_000_000_000.0 / targetHz).toLong() - 500_000L
+            if (panes && frameTimeNanos - lastUiRequest >= interval) {
+                copy(ambientOnly = false)
+                lastUiRequest = frameTimeNanos
+                lastAmbientRequest = frameTimeNanos
+            } else if (!panes && visible && ambientColors != null && frameTimeNanos - lastAmbientRequest > 900_000_000L) {
+                // Use a tiny 64px copy when controls are hidden and only ambient edge glow is active.
+                copy(ambientOnly = true)
+                lastAmbientRequest = frameTimeNanos
             }
-            if(panes)choreographer.postFrameCallback(this)
-            else choreographer.postFrameCallbackDelayed(this,if(ambientColors!=null)150L else 300L)
+            if (panes) {
+                idlePaused = false
+                choreographer.postFrameCallback(this)
+            } else if (visible && ambientColors != null) {
+                idlePaused = false
+                val remainingMs = ((900_000_000L - (frameTimeNanos - lastAmbientRequest)) / 1_000_000L)
+                    .coerceIn(150L, 900L)
+                choreographer.postFrameCallbackDelayed(this, remainingMs)
+            } else {
+                // Zero idle Choreographer wakeups during full-screen playback with controls hidden
+                // and ambient glow disabled; wake() restarts immediately when any glass pane appears.
+                idlePaused = true
+            }
         }
     }
+
     fun start() {
         GlassBackdrop.video(owner, this)
-        if (running) {wake();return}
+        if (running) {
+            wake()
+            return
+        }
         running = true
+        idlePaused = false
         choreographer.postFrameCallback(tick)
     }
-    fun wake() {lastUiRequest=0L;if(running){choreographer.removeFrameCallback(tick);choreographer.postFrameCallback(tick)}}
-    fun stop() { running = false; choreographer.removeFrameCallback(tick) }
+
+    fun wake() {
+        lastUiRequest = 0L
+        if (!running) return
+        idlePaused = false
+        choreographer.removeFrameCallback(tick)
+        if (owner.windowVisibility == View.VISIBLE) {
+            copy(ambientOnly = false)
+            lastUiRequest = System.nanoTime()
+            lastAmbientRequest = lastUiRequest
+        }
+        choreographer.postFrameCallback(tick)
+    }
+
+    fun stop() {
+        running = false
+        idlePaused = false
+        choreographer.removeFrameCallback(tick)
+    }
+
     fun release() {
         stop()
-        ambientColors=null
+        ambientColors = null
         GlassBackdrop.video(owner, null)
-        // Render-thread display lists may still retain the previous bitmap; let GC release it.
         synchronized(bufferLock) {
             front = null
             previousFront = null
             buffers.fill(null)
+            ambientBuffer = null
+            ambientInFlight = false
         }
     }
+
     private fun sampleEdge(bitmap: Bitmap, horizontal: Boolean, far: Boolean): Int {
         var r = 0; var g = 0; var b = 0
         val w = bitmap.width - 1
@@ -172,11 +242,53 @@ internal class VideoGlassBackdrop(private val owner: View) {
         }
         return android.graphics.Color.rgb(r / 24, g / 24, b / 24)
     }
-    private fun copy() {
+
+    private fun copy(ambientOnly: Boolean) {
         val surface = source ?: return
-        if(waitingForFormat)return
+        if (waitingForFormat) return
         if (!surface.isShown || !surface.holder.surface.isValid || frameWidth <= 0 || frameHeight <= 0) return
-        val scale = minOf(1f, 512f / maxOf(frameWidth, frameHeight))
+
+        if (ambientOnly) {
+            val scale = minOf(1f, AMBIENT_MAX_DIM / maxOf(frameWidth, frameHeight))
+            val w = (frameWidth * scale).roundToInt().coerceAtLeast(2)
+            val h = (frameHeight * scale).roundToInt().coerceAtLeast(2)
+            val target = synchronized(bufferLock) {
+                if (ambientInFlight) return
+                val bmp = ambientBuffer?.takeIf { it.width == w && it.height == h }
+                    ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { ambientBuffer = it }
+                ambientInFlight = true
+                bmp
+            }
+            val requestGeneration = generation
+            srcRect.set(0, 0, frameWidth, frameHeight)
+            try {
+                PixelCopy.request(surface, srcRect, target, { result ->
+                    var top = 0; var bottom = 0; var left = 0; var right = 0
+                    var hasAmbient = false
+                    if (result == PixelCopy.SUCCESS && running && requestGeneration == generation) {
+                        lastAmbient = android.os.SystemClock.uptimeMillis()
+                        top = sampleEdge(target, horizontal = true, far = false)
+                        bottom = sampleEdge(target, horizontal = true, far = true)
+                        left = sampleEdge(target, horizontal = false, far = false)
+                        right = sampleEdge(target, horizontal = false, far = true)
+                        hasAmbient = true
+                    }
+                    mainHandler.post {
+                        synchronized(bufferLock) { ambientInFlight = false }
+                        if (hasAmbient && running && requestGeneration == generation && source === surface) {
+                            ambientColors?.invoke(top, bottom, left, right)
+                        }
+                    }
+                }, copyHandler)
+            } catch (_: IllegalArgumentException) {
+                synchronized(bufferLock) { ambientInFlight = false }
+            }
+            return
+        }
+
+        // 320px max dim is well below every glass blur kernel (14-30 physical px) while cutting
+        // PixelCopy readback, sameAs() scan, and GPU texture upload bandwidth by 2.56x vs 512px.
+        val scale = minOf(1f, GLASS_MAX_DIM / maxOf(frameWidth, frameHeight))
         val w = (frameWidth * scale).roundToInt().coerceAtLeast(2)
         val h = (frameHeight * scale).roundToInt().coerceAtLeast(2)
         val target = synchronized(bufferLock) {
@@ -196,8 +308,8 @@ internal class VideoGlassBackdrop(private val owner: View) {
             pending.add(bmp)
             bmp
         }
-        val copyStarted=android.os.SystemClock.elapsedRealtimeNanos()
-        val serial=++requestedSerial
+        val copyStarted = android.os.SystemClock.elapsedRealtimeNanos()
+        val serial = ++requestedSerial
         val requestGeneration = generation
         val wantAmbient = ambientColors != null
         srcRect.set(0, 0, frameWidth, frameHeight)
@@ -213,8 +325,6 @@ internal class VideoGlassBackdrop(private val owner: View) {
                     latencyMs = (android.os.SystemClock.elapsedRealtimeNanos() - copyStarted) / 1_000_000L
                     prevSnap = synchronized(bufferLock) { front.also { comparing = it } }
                     try {
-                        // Native pixel comparison is exact; run off the main thread so 1-2 MB scans
-                        // never stall UI frames. Unchanged copies do not invalidate Gaussian layers.
                         changed = prevSnap == null || !target.sameAs(prevSnap)
                         val now = android.os.SystemClock.uptimeMillis()
                         if (wantAmbient && now - lastAmbient >= 850L) {
@@ -252,22 +362,46 @@ internal class VideoGlassBackdrop(private val owner: View) {
             synchronized(bufferLock) { pending.remove(target) }
         }
     }
-    fun draw(canvas: Canvas, pane: View) {
+
+    fun draw(
+        canvas: Canvas,
+        pane: View,
+        paneScreenX: Int = Int.MIN_VALUE,
+        paneScreenY: Int = Int.MIN_VALUE,
+    ) {
         val surface = source ?: return
         val bitmap = front ?: return
-        pane.getLocationOnScreen(ownerPosition)
-        if(!waitingForFormat && surface.holder.surface.isValid || lastGeometry.isEmpty) {
+        val ox: Int
+        val oy: Int
+        if (paneScreenX != Int.MIN_VALUE && paneScreenY != Int.MIN_VALUE) {
+            ox = paneScreenX
+            oy = paneScreenY
+        } else {
+            pane.getLocationOnScreen(ownerPosition)
+            ox = ownerPosition[0]
+            oy = ownerPosition[1]
+        }
+        // geometryChanged() refreshes lastGeometry once per frame in GlassBackdrop's OnPreDrawListener;
+        // only fall back to querying surface geometry here if lastGeometry has not been populated yet.
+        if (lastGeometry.isEmpty) {
             surface.getLocationOnScreen(sourcePosition)
             effectiveScale(surface)
-            lastGeometry.set(sourcePosition[0].toFloat(),sourcePosition[1].toFloat(),
-                sourcePosition[0]+surface.width*scaleOut[0],sourcePosition[1]+surface.height*scaleOut[1])
+            lastGeometry.set(
+                sourcePosition[0].toFloat(),
+                sourcePosition[1].toFloat(),
+                sourcePosition[0] + surface.width * scaleOut[0],
+                sourcePosition[1] + surface.height * scaleOut[1],
+            )
         }
         destination.set(lastGeometry)
-        destination.offset(-ownerPosition[0].toFloat(),-ownerPosition[1].toFloat())
+        destination.offset(-ox.toFloat(), -oy.toFloat())
         canvas.drawBitmap(bitmap, null, destination, paint)
     }
 
     private companion object {
+        const val GLASS_MAX_DIM = 320f
+        const val AMBIENT_MAX_DIM = 64f
+
         private val copyThread = HandlerThread("video-glass-copy").apply {
             isDaemon = true
             start()

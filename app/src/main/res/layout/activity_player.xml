@@ -19,6 +19,11 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:visibility="gone" />
+    <org.spatialplayer.ui.GlassSubtitleOverlay
+        android:id="@+id/glassSubtitleOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
     <View
         android:id="@+id/gestureLayer"
         android:layout_width="match_parent"
@@ -80,6 +85,14 @@
                 android:ellipsize="end"
                 android:textColor="@color/text_primary"
                 android:textSize="17sp" />
+            <org.spatialplayer.ui.HeadTrackingIndicatorView
+                android:id="@+id/buttonHeadTrack"
+                android:layout_marginStart="6dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:background="@drawable/bg_glass_button"
+                android:visibility="gone"
+                android:contentDescription="@string/head_tracking_title" />
             <ImageButton
                 android:id="@+id/buttonInspect"
                 android:layout_marginStart="6dp"
@@ -220,49 +233,78 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content" />
         </HorizontalScrollView>
+        <org.spatialplayer.ui.SeekPreviewView
+            android:id="@+id/seekPreview"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|start"
+            android:visibility="gone" />
     </FrameLayout>
     <LinearLayout
         android:id="@+id/errorCard"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="top"
-        android:layout_marginStart="18dp"
-        android:layout_marginEnd="18dp"
-        android:layout_marginTop="128dp"
+        android:layout_gravity="center"
+        android:layout_marginHorizontal="24dp"
         android:background="@drawable/bg_glass_panel"
+        android:clipChildren="false"
+        android:clipToPadding="false"
         android:orientation="vertical"
-        android:padding="18dp"
+        android:padding="22dp"
         android:visibility="gone">
         <TextView
-            style="@style/Text.Title"
+            android:id="@+id/errorTitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:fontFamily="@font/inter"
             android:text="@string/error_playback"
-            android:textColor="@color/bad" />
+            android:textColor="@color/bad"
+            android:textSize="18sp"
+            android:textStyle="bold" />
         <TextView
             android:id="@+id/errorText"
-            style="@style/Text.Mono"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp" />
+            android:layout_marginTop="10dp"
+            android:fontFamily="monospace"
+            android:lineSpacingExtra="3dp"
+            android:maxLines="8"
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp" />
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="18dp"
+            android:clipChildren="false"
+            android:clipToPadding="false"
             android:orientation="horizontal">
             <TextView
                 android:id="@+id/buttonDismissError"
-                style="@style/GlassButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/close" />
+                android:layout_width="0dp"
+                android:layout_height="46dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_glass_button"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="@font/inter"
+                android:gravity="center"
+                android:text="@string/close"
+                android:textColor="@color/text_primary"
+                android:textSize="15sp" />
             <TextView
                 android:id="@+id/buttonCopyError"
-                style="@style/GlassButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_width="0dp"
+                android:layout_height="46dp"
                 android:layout_marginStart="10dp"
-                android:text="@string/copy_detail" />
+                android:layout_weight="1"
+                android:background="@drawable/bg_glass_button"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="@font/inter"
+                android:gravity="center"
+                android:text="@string/copy_detail"
+                android:textColor="@color/text_primary"
+                android:textSize="15sp" />
         </LinearLayout>
     </LinearLayout>
 </FrameLayout>

@@ -190,6 +190,22 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     /** Subtitle tuning, adjustable from the subtitle panel while playing. */
     private var subtitleSizeSp: Float = 0f
     private var subtitlePositionFraction: Float = 0f
+    private var subtitleGlassBackground: Boolean = false
+    private var subtitlePreviewActive: Boolean = false
+    private var lastCueHasBitmap: Boolean = false
+    private var lastCueText: CharSequence? = null
+    private lateinit var headTracking: org.spatialplayer.media.HeadTrackingController
+    private var spatialAvailableCached: Boolean = false
+    private var lastHeadTrackPanelPushMs: Long = 0L
+    private var lastHeadTrackPanelState: org.spatialplayer.media.HeadTrackingController.State? = null
+    @Volatile private var cachedRootHdrSummary: String? = null
+    private var lastRootHdrProbeMs = 0L
+    private var lastTimeCurrentSec = -1L
+    private var lastTimeRemainingSec = -1L
+    private val hitLocation = IntArray(2)
+    private var cachedCapsuleControls: List<View>? = null
+    private var lastWrittenBrightnessInt = -1
+    private var brightnessModeVerified = false
 
     private var scaleMode = VideoRectCalculator.SCALE_FIT
     private var userZoom = 1f
@@ -263,6 +279,9 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             gestures.setViewport(r - l, b - t)
             // Sensitivity is measured against the window, not the picture; see the controller.
             gestures.setDragReferenceHeight(binding.gestureLayer.height)
+            if (subtitleGlassBackground) {
+                binding.glassSubtitleOverlay.setStyle(subtitleSizeSp, subtitlePositionFraction, b - t)
+            }
         }
         binding.controlsOverlay.post {
             gestures.setViewport(binding.controlsOverlay.width, binding.controlsOverlay.height)
@@ -277,10 +296,52 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             if (r - l != or - ol || b - t != ob - ot) updateVideoRect()
         }
 
-        inspectorSheet = InspectorSheet(this).apply { callback = this@PlayerActivity }
+        inspectorSheet = InspectorSheet(this).apply {
+            callback = this@PlayerActivity
+            onPreviewScrubChanged = { panel, active ->
+                if (panel == InspectorSheet.Panel.SUBTITLES) {
+                    subtitlePreviewActive = active
+                    applySubtitleStyle()
+                }
+            }
+            onHeadTrackingDialDragged = { stageYawDeg, commitAnchor ->
+                if (headTracking.state.mode == org.spatialplayer.media.HeadTrackingController.Mode.SYSTEM) {
+                    settings.headTrackingCenterMode = SettingsStore.HT_CENTER_LOCKED
+                }
+                headTracking.setCenterOffsetFromHead(stageYawDeg, commitAnchor)
+            }
+            onHeadTrackingRecenter = {
+                headTracking.recenterNow()
+                showFeedback("Head tracking recentered")
+            }
+        }
         overflowSheet = OverflowSheet(this)
+        spatialAvailableCached = DeviceCapabilities.spatialSnapshot(this).available
+        headTracking = org.spatialplayer.media.HeadTrackingController(this) { state ->
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                updateHeadTrackingIndicator(state)
+                inspectorSheet.updateHeadTrackingState(state)
+                if (inspectorSheet.isOpen && inspectorSheet.shownPanel == InspectorSheet.Panel.HEAD_TRACKING) {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val prev = lastHeadTrackPanelState
+                    val statusChanged = prev == null ||
+                        prev.mode != state.mode ||
+                        prev.rootActive != state.rootActive ||
+                        prev.sensorAvailable != state.sensorAvailable ||
+                        prev.rootError != state.rootError ||
+                        prev.transport != state.transport
+                    if (statusChanged || now - lastHeadTrackPanelPushMs >= 200L) {
+                        lastHeadTrackPanelPushMs = now
+                        lastHeadTrackPanelState = state
+                        panels.populateHeadTrackingPanel(state)
+                    }
+                }
+            }
+        }
 
         setUpControls()
+        updateHeadTrackingIndicator(headTracking.state)
         setUpBackHandling()
         updateTitle()
         startRefreshLoop()
@@ -291,6 +352,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     }
 
     private fun openMediaUri(uri: Uri) {
+        binding.seekPreview.setMedia(uri)
         // Reopened from the media notification: the engine is already on this item, so attaching
         // to it is the whole job. Rebuilding the media item would restart the track from zero and
         // drop the notification's position.
@@ -402,6 +464,22 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         // old row of buttons showed at a glance is still one tap away rather than hidden.
         binding.buttonMore.setOnClickListener { showOverflowSheet() }
 
+        binding.buttonHeadTrack.setOnClickListener {
+            showInspector(InspectorSheet.Panel.HEAD_TRACKING)
+        }
+        binding.buttonHeadTrack.setOnLongClickListener {
+            headTracking.recenterNow()
+            Haptics.touch(binding.buttonHeadTrack)
+            showFeedback(
+                if (headTracking.state.mode == org.spatialplayer.media.HeadTrackingController.Mode.LOCKED) {
+                    "Center locked"
+                } else {
+                    "Head tracking recentered"
+                },
+            )
+            true
+        }
+
         // The live readouts. These are the primary way in, so they sit in the chrome rather than
         // hiding behind a long-press.
         binding.buttonInspect.setOnClickListener {
@@ -416,7 +494,10 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             override fun onScrubStart() {
                 isScrubbing = true
                 Haptics.touch(binding.seekBar)
-                showControlsTemporarily()
+                showControls()
+                cancelControlsTimeout()
+                val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                binding.seekPreview.startScrub(mediaUri, engine.hasVideo, landscape)
             }
 
             override fun onScrubMove(fraction: Float) {
@@ -425,12 +506,23 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                     val position = (duration * fraction).toLong()
                     binding.timeCurrent.text = TextSpans.timecode(position)
                     binding.timeRemaining.text = "-" + TextSpans.timecode(duration - position)
+                    binding.seekPreview.updateScrub(
+                        positionMs = position,
+                        fraction = fraction,
+                        seekBar = binding.seekBar,
+                        anchorTopView = binding.controlGlass,
+                        parentOverlay = binding.controlsOverlay,
+                    )
                 }
             }
 
             override fun onScrubCancel() {
                 isScrubbing = false
+                lastTimeCurrentSec = -1L
+                lastTimeRemainingSec = -1L
+                binding.seekPreview.endScrub()
                 updateProgress()
+                showControlsTemporarily()
             }
 
             override fun onScrubStop(fraction: Float) {
@@ -439,7 +531,11 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                     engine.player?.seekTo((duration * fraction).toLong().coerceAtLeast(0L))
                 }
                 isScrubbing = false
+                lastTimeCurrentSec = -1L
+                lastTimeRemainingSec = -1L
+                binding.seekPreview.endScrub()
                 Haptics.release(binding.seekBar)
+                showControlsTemporarily()
             }
         }
 
@@ -473,6 +569,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         // buzz twice on the same touch.
         listOf(
             binding.buttonBack,
+            binding.buttonHeadTrack,
             binding.buttonInspect,
             binding.buttonMetadata,
             binding.buttonRewind,
@@ -480,6 +577,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             binding.buttonForward,
             binding.buttonMore,
             binding.centerPlayPause,
+            binding.buttonDismissError,
             binding.buttonCopyError,
         ).forEach { Haptics.attachTo(it) }
     }
@@ -504,11 +602,92 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
      * than none.
      */
     private fun applySubtitleStyle() {
+        val useGlass = subtitleGlassBackground && !lastCueHasBitmap
+        val previewText = if (subtitlePreviewActive && lastCueText.isNullOrEmpty()) "Subtitle preview" else lastCueText
         binding.playerView.subtitleView?.apply {
             setApplyEmbeddedStyles(true)
             setApplyEmbeddedFontSizes(false)
             setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, subtitleSizeSp)
             setBottomPaddingFraction(subtitlePositionFraction)
+            visibility = if (useGlass) View.GONE else View.VISIBLE
+            if (!useGlass) {
+                if (subtitlePreviewActive && lastCueText.isNullOrEmpty()) {
+                    setCues(listOf(androidx.media3.common.text.Cue.Builder().setText("Subtitle preview").build()))
+                } else if (!subtitlePreviewActive && lastCueText.isNullOrEmpty() && !lastCueHasBitmap) {
+                    setCues(emptyList())
+                }
+            }
+        }
+        binding.glassSubtitleOverlay.apply {
+            visibility = if (useGlass) View.VISIBLE else View.GONE
+            if (useGlass) warmUp()
+            setStyle(subtitleSizeSp, subtitlePositionFraction, binding.playerRoot.height.coerceAtLeast(resources.displayMetrics.heightPixels))
+            setCueText(if (useGlass) previewText else null, immediate = !useGlass)
+        }
+    }
+
+    private fun updateHeadTrackingIndicator(state: org.spatialplayer.media.HeadTrackingController.State) {
+        val show = spatialAvailableCached || state.sensorAvailable || state.spatialHeadTrackerAvailable ||
+            state.mode != org.spatialplayer.media.HeadTrackingController.Mode.SYSTEM
+        val targetVis = if (show) View.VISIBLE else View.GONE
+        if (binding.buttonHeadTrack.visibility != targetVis) {
+            binding.buttonHeadTrack.visibility = targetVis
+        }
+        binding.buttonHeadTrack.update(state)
+        val desiredRole = if (state.mode != org.spatialplayer.media.HeadTrackingController.Mode.SYSTEM) {
+            R.id.glass_role_button_active
+        } else {
+            R.id.glass_role_button
+        }
+        if (binding.buttonHeadTrack.tag != desiredRole) {
+            binding.buttonHeadTrack.tag = desiredRole
+            GlassInstaller.apply(binding.buttonHeadTrack)
+        }
+    }
+
+    private fun resolveHeadTrackingMode(raw: String): org.spatialplayer.media.HeadTrackingController.Mode = when (raw) {
+        SettingsStore.HT_CENTER_LOCKED -> org.spatialplayer.media.HeadTrackingController.Mode.LOCKED
+        SettingsStore.HT_CENTER_FOLLOW -> org.spatialplayer.media.HeadTrackingController.Mode.FOLLOW
+        else -> org.spatialplayer.media.HeadTrackingController.Mode.SYSTEM
+    }
+
+    private fun probeRootPanelHdrAsync() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastRootHdrProbeMs < 1_000L) return
+        lastRootHdrProbeMs = now
+        lifecycleScope.launch(Dispatchers.IO) {
+            val summary = runCatching {
+                val proc = ProcessBuilder(
+                    "su",
+                    "-c",
+                    "dumpsys display | grep -E 'mAppliedHDR=|mHbmMode=|Display Brightness=|Display SdrBrightness=|mBaseDisplayInfo=' | head -n 8",
+                ).redirectErrorStream(true).start()
+                val text = proc.inputStream.bufferedReader().readText()
+                proc.waitFor()
+                if (proc.exitValue() != 0 || text.isBlank()) return@runCatching null
+                val applied = Regex("mAppliedHDR=(\\w+)").find(text)?.groupValues?.get(1)
+                val hbm = Regex("mHbmMode=([^\\s]+)").find(text)?.groupValues?.get(1)
+                val br = Regex("Display Brightness=([0-9.]+)").find(text)?.groupValues?.get(1)?.toFloatOrNull()
+                val sdr = Regex("Display SdrBrightness=([0-9.]+)").find(text)?.groupValues?.get(1)?.toFloatOrNull()
+                val ratio = Regex("hdrSdrRatio\\s+([0-9.]+)").find(text)?.groupValues?.get(1)?.toFloatOrNull()
+                buildString {
+                    append(hbm ?: "unknown")
+                    if (applied != null) append(" · applied=").append(applied)
+                    if (ratio != null) append(String.format(Locale.US, " · %.2fx", ratio))
+                    if (br != null && sdr != null) {
+                        append(String.format(Locale.US, " (%.0f/%.0f nits)", br * 1000f, sdr * 1000f))
+                    }
+                }
+            }.getOrNull()
+            if (summary != null) {
+                val changed = cachedRootHdrSummary != summary
+                cachedRootHdrSummary = summary
+                if (changed) {
+                    runOnUiThread {
+                        if (!isDestroyed) refreshOpenReadoutPanel()
+                    }
+                }
+            }
         }
     }
 
@@ -516,7 +695,11 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         audioDownmixNote = null
         lastDownmixNote = null
         itemHasVideo = null
+        lastCueHasBitmap = false
+        lastCueText = null
         subtitleVisibleCount = 8
+        lastTimeCurrentSec = -1L
+        lastTimeRemainingSec = -1L
         loadChapters()
         binding.mediaTitle.text = displayName
         updateStreamChips()
@@ -661,6 +844,12 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                     run = { showInspector(InspectorSheet.Panel.AUDIO) },
                 ),
                 OverflowSheet.Action("Playback",null,R.drawable.ic_play) {showInspector(InspectorSheet.Panel.PLAYBACK)},
+                OverflowSheet.Action(
+                    label = getString(R.string.head_tracking_title),
+                    detail = headTrackingSummary(),
+                    iconRes = R.drawable.ic_head_tracking,
+                    run = { showInspector(InspectorSheet.Panel.HEAD_TRACKING) },
+                ),
             ),
             // The sheet covers the capsule; leaving the chrome drawn underneath shows it through the
             // translucent rows. Take it away while the sheet is up and bring it back afterwards.
@@ -685,6 +874,16 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         VideoRectCalculator.SCALE_FILL -> getString(R.string.scale_fill)
         VideoRectCalculator.SCALE_ZOOM -> getString(R.string.scale_zoom)
         else -> getString(R.string.scale_stretch)
+    }
+
+    private fun headTrackingSummary(): String {
+        val st = if (::headTracking.isInitialized) headTracking.state else return "System"
+        return when (st.mode) {
+            org.spatialplayer.media.HeadTrackingController.Mode.LOCKED -> "Locked"
+            org.spatialplayer.media.HeadTrackingController.Mode.FOLLOW ->
+                String.format(Locale.US, "Follow %.0f°/s", st.followDegPerSec)
+            org.spatialplayer.media.HeadTrackingController.Mode.SYSTEM -> "System"
+        }
     }
 
     /** Short "what is playing" text for the overflow sheet, or null when there is nothing to say. */
@@ -754,10 +953,43 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
      * timer would fail for reasons that have nothing to do with what it is measuring.
      */
     internal fun showControls() {
+        val wasShown = PlayerAnimation.isShown(binding.controlsOverlay)
         PlayerAnimation.show(binding.controlsOverlay)
+        if (!wasShown) {
+            syncVisibleProgressNow()
+            if (::headTracking.isInitialized) binding.buttonHeadTrack.invalidate()
+        }
+    }
+
+    private fun syncVisibleProgressNow() {
+        val sample = engine.sample()
+        lastSample = sample
+        val seekable = sample.durationMs > 0 && engine.player?.isCurrentMediaItemSeekable == true
+        if (binding.seekBar.isEnabled != seekable) binding.seekBar.isEnabled = seekable
+        if (!isScrubbing && sample.durationMs > 0) {
+            val fraction = sample.positionMs.toFloat() / sample.durationMs
+            binding.seekBar.forceProgress(fraction)
+            binding.seekBar.setBuffered(sample.bufferedMs.toFloat() / sample.durationMs)
+            updateTimecodeViews(sample.positionMs, (sample.durationMs - sample.positionMs).coerceAtLeast(0L))
+        }
+    }
+
+    private fun updateTimecodeViews(positionMs: Long, remainingMs: Long) {
+        val curSec = positionMs / 1_000L
+        if (curSec != lastTimeCurrentSec) {
+            lastTimeCurrentSec = curSec
+            binding.timeCurrent.text = TextSpans.timecode(positionMs)
+        }
+        val remSec = remainingMs / 1_000L
+        if (remSec != lastTimeRemainingSec) {
+            lastTimeRemainingSec = remSec
+            binding.timeRemaining.text = "-" + TextSpans.timecode(remainingMs)
+        }
     }
 
     private fun hideControls() {
+        // Never hide chrome mid-scrub: seekPreview and seekBar live inside controlsOverlay.
+        if (isScrubbing) return
         // `gone = true` parks the overlay at `INVISIBLE` once it has faded, so its buttons stop
         // taking touches. Without it a tap on the (invisible) Back, Inspect or Metadata button was
         // delivered to the button instead of starting a gesture, so nothing appeared to happen.
@@ -770,13 +1002,14 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     private fun showControlsTemporarily(delayMs: Long = CONTROLS_TIMEOUT_MS) {
         showControls()
         hideControlsRunnable?.let { ambientHandler.removeCallbacks(it) }
-        // While a sheet is up the chrome must stay put; the sheet's own dismissal restarts the
-        // countdown, so an unattended timer here would hide it out from under the user.
-        if (inspectorSheet.isOpen) {
+        // While a sheet is up or the user is dragging the seek bar, keep the chrome visible.
+        if (inspectorSheet.isOpen || isScrubbing) {
             hideControlsRunnable = null
             return
         }
-        val runnable = Runnable { hideControls() }
+        val runnable = Runnable {
+            if (!isScrubbing && !inspectorSheet.isOpen) hideControls()
+        }
         hideControlsRunnable = runnable
         ambientHandler.postDelayed(runnable, delayMs)
     }
@@ -857,24 +1090,22 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         val scroll = binding.playerChipScroll
         if (!PlayerAnimation.isShown(binding.controlsOverlay)) return false
         if (!PlayerAnimation.isShown(scroll)) return false
-        val location = IntArray(2)
-        scroll.getLocationOnScreen(location)
-        return rawX >= location[0] &&
-            rawX <= location[0] + scroll.width &&
-            rawY >= location[1] &&
-            rawY <= location[1] + scroll.height
+        scroll.getLocationOnScreen(hitLocation)
+        return rawX >= hitLocation[0] &&
+            rawX <= hitLocation[0] + scroll.width &&
+            rawY >= hitLocation[1] &&
+            rawY <= hitLocation[1] + scroll.height
     }
 
     private fun isInsideControls(rawX: Float, rawY: Float): Boolean {
         if (!PlayerAnimation.isShown(binding.controlsOverlay)) return false
         // A small bleed keeps the touch target comfortable at the edges of each control.
         val bleed = 6f * resources.displayMetrics.density
-        val location = IntArray(2)
         for (control in capsuleControls()) {
-            if (control.width == 0 || control.height == 0) continue
-            control.getLocationOnScreen(location)
-            val left = location[0] - bleed
-            val top = location[1] - bleed
+            if (control.width == 0 || control.height == 0 || !control.isShown) continue
+            control.getLocationOnScreen(hitLocation)
+            val left = hitLocation[0] - bleed
+            val top = hitLocation[1] - bleed
             if (rawX >= left && rawX <= left + control.width + bleed * 2 &&
                 rawY >= top && rawY <= top + control.height + bleed * 2
             ) {
@@ -884,8 +1115,9 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         return false
     }
 
-    private fun capsuleControls(): List<View> = listOf(
+    private fun capsuleControls(): List<View> = cachedCapsuleControls ?: listOf(
         binding.buttonBack,
+        binding.buttonHeadTrack,
         binding.buttonInspect,
         binding.buttonMetadata,
         binding.buttonSpeed,
@@ -894,7 +1126,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         binding.buttonForward,
         binding.seekBar,
         binding.buttonMore,
-    )
+    ).also { cachedCapsuleControls = it }
 
     override fun onSingleTap() {
         if (inspectorSheet.isOpen) return
@@ -944,10 +1176,14 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             binding.seekBar.forceProgress((target.toFloat() / duration).coerceIn(0f, 1f))
         }
         isScrubbing = false
+        lastTimeCurrentSec = -1L
+        lastTimeRemainingSec = -1L
         showControlsTemporarily()
     }
     override fun onScrubCancel() {
         isScrubbing=false
+        lastTimeCurrentSec = -1L
+        lastTimeRemainingSec = -1L
         showControlsTemporarily()
     }
 
@@ -979,35 +1215,44 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                     128,
                 )
                 brightnessAccumulator = (sys / 255f).coerceIn(0.01f, 1f)
+                lastWrittenBrightnessInt = sys
+                brightnessModeVerified = false
             }
             val previousPercent = (brightnessAccumulator * 100f).toInt()
             val applied = (brightnessAccumulator + delta).coerceIn(0.01f, 1f)
             brightnessAccumulator = applied
             if (delta != 0f) {
-                val mode = android.provider.Settings.System.getInt(
-                    contentResolver,
-                    android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE,
-                    android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
-                )
-                if (mode != android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL) {
-                    runCatching {
-                        android.provider.Settings.System.putInt(
-                            contentResolver,
-                            android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE,
-                            android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
-                        )
+                if (!brightnessModeVerified) {
+                    brightnessModeVerified = true
+                    val mode = android.provider.Settings.System.getInt(
+                        contentResolver,
+                        android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE,
+                        android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+                    )
+                    if (mode != android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL) {
+                        runCatching {
+                            android.provider.Settings.System.putInt(
+                                contentResolver,
+                                android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE,
+                                android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+                            )
+                        }
                     }
                 }
                 val sysValue = kotlin.math.round(applied * 255f).toInt().coerceIn(1, 255)
-                runCatching {
-                    android.provider.Settings.System.putInt(
-                        contentResolver,
-                        android.provider.Settings.System.SCREEN_BRIGHTNESS,
-                        sysValue,
-                    )
+                if (sysValue != lastWrittenBrightnessInt) {
+                    lastWrittenBrightnessInt = sysValue
+                    runCatching {
+                        android.provider.Settings.System.putInt(
+                            contentResolver,
+                            android.provider.Settings.System.SCREEN_BRIGHTNESS,
+                            sysValue,
+                        )
+                    }
                 }
             }
-            if ((applied * 100f).toInt() != previousPercent) Haptics.tick(binding.gestureLayer)
+            val nextPercent = (applied * 100f).toInt()
+            if (nextPercent != previousPercent) Haptics.tick(binding.gestureLayer)
             showFeedback(String.format(Locale.US, "Brightness %.0f%%", applied * 100f))
             return
         }
@@ -1055,19 +1300,21 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         if (max <= 0) return
 
+        val currentVol = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
         if (volumeAccumulator == Float.MIN_VALUE) {
-            volumeAccumulator = manager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()
+            volumeAccumulator = currentVol.toFloat()
         }
 
         val exact = volumeAccumulator + delta * max
         val next = exact.toInt().coerceIn(0, max)
-        if (next != manager.getStreamVolume(AudioManager.STREAM_MUSIC)) {
+        var displayedVol = currentVol
+        if (next != currentVol) {
             manager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
             Haptics.tick(binding.gestureLayer)
+            displayedVol = next
         }
         volumeAccumulator = exact.coerceIn(0f, max.toFloat())
-        Log.d(TAG, "volDelta delta=$delta exact=$exact next=$next max=$max")
-        showFeedback("Volume ${(manager.getStreamVolume(AudioManager.STREAM_MUSIC) * 100) / max}%")
+        showFeedback("Volume ${(displayedVol * 100) / max}%")
     }
 
     // ------------------------------------------------------------------ ambient + geometry
@@ -1259,6 +1506,11 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             engine.play()
         }
         syncWindowHdrMode()
+        spatialAvailableCached = DeviceCapabilities.spatialSnapshot(this, forceRefresh = true).available
+        headTracking.start(
+            resolveHeadTrackingMode(settings.headTrackingCenterMode),
+            settings.headTrackingFollowDegPerSec,
+        )
         engine.player?.videoSize?.takeIf { it.width > 0 && it.height > 0 }?.let { videoSize = it }
         attachGlassBackdrop()
         updateVideoRect()
@@ -1322,9 +1574,11 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
         subtitleSizeSp = settings.subtitleSizeSp
         subtitlePositionFraction = settings.subtitlePositionFraction
+        subtitleGlassBackground = settings.subtitleGlassBackground
         applySubtitleStyle()
 
         if (::gestures.isInitialized) gestures.verticalGain = settings.verticalGain
+        if (::headTracking.isInitialized) headTracking.refreshIfNeeded()
 
     }
 
@@ -1376,10 +1630,15 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
 
     override fun onPause() {
         super.onPause()
-        if (shouldPauseForBackground()) {
+        binding.seekPreview.endScrub()
+        val pauseForBg = shouldPauseForBackground()
+        if (pauseForBg) {
+            if (::headTracking.isInitialized) headTracking.stop()
             if (engine.player?.playWhenReady == true) pausedForBackground = true
             engine.pause()
         }
+        // When background playback keeps running (e.g. screen turned off during audio/video),
+        // keep headTracking alive so Locked and Follow stay anchored continuously.
         rememberPlaybackPosition()
         binding.controlGlass.setAmbientColors(null)
     }
@@ -1410,6 +1669,8 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     override fun onDestroy() {
         rememberPlaybackPosition()
         refreshJob?.cancel()
+        if (::headTracking.isInitialized) headTracking.release()
+        binding.seekPreview.release()
         gestures.release()
         inspectorSheet.dismissNow()
         overflowSheet.hide()
@@ -1590,6 +1851,17 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
      * Surfaced rather than swallowed: a 7.1 track quietly arriving as 5.1 looks like a bug in the
      * app, and the reason - the output sink refused eight channels - is worth one line of text.
      */
+    override fun onEngineCues(cueGroup: androidx.media3.common.text.CueGroup) {
+        lastCueHasBitmap = cueGroup.cues.any { it.bitmap != null }
+        lastCueText = cueGroup.cues
+            .mapNotNull { it.text?.toString()?.trim()?.takeIf { t -> t.isNotEmpty() } }
+            .joinToString("\n")
+            .takeIf { it.isNotEmpty() }
+        if (subtitleGlassBackground) {
+            applySubtitleStyle()
+        }
+    }
+
     override fun onEnginePlayerChanged(player: ExoPlayer) {
         if (!::binding.isInitialized || isDestroyed) return
         if (binding.playerView.player !== player) {
@@ -1618,11 +1890,13 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         refreshJob?.cancel()
         refreshJob = lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                var tickCount = 0
                 while (isActive) {
                     updateProgress()
-                    if (inspectorSheet.isOpen) {
+                    if (inspectorSheet.isOpen && (tickCount % 4 == 0)) {
                         refreshOpenReadoutPanel()
                     }
+                    tickCount++
                     delay(250L)
                 }
             }
@@ -1633,19 +1907,21 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         val sample = engine.sample()
         lastSample = sample
         syncBufferingIndicator(sample)
-        binding.controlGlass.setBackdropFrameRate(sample.videoFrameRate*sample.playbackSpeed,sample.renderedFrames.toLong())
-        binding.seekBar.isEnabled = sample.durationMs > 0 && engine.player?.isCurrentMediaItemSeekable == true
-        if (!isScrubbing && sample.durationMs > 0) {
-            val fraction = sample.positionMs.toFloat() / sample.durationMs
-            binding.seekBar.setProgress(fraction)
-            binding.seekBar.setBuffered(sample.bufferedMs.toFloat() / sample.durationMs)
-            binding.timeCurrent.text = TextSpans.timecode(sample.positionMs)
-            binding.timeRemaining.text =
-                "-" + TextSpans.timecode((sample.durationMs - sample.positionMs).coerceAtLeast(0L))
-        }
-        if (sample.playbackSpeed != lastDisplayedSpeed) {
-            lastDisplayedSpeed = sample.playbackSpeed
-            binding.buttonSpeed.text = String.format(Locale.US, "%.2g×", sample.playbackSpeed)
+        binding.controlGlass.setBackdropFrameRate(sample.videoFrameRate * sample.playbackSpeed, sample.renderedFrames.toLong())
+        val controlsShown = PlayerAnimation.isShown(binding.controlsOverlay)
+        if (controlsShown) {
+            val seekable = sample.durationMs > 0 && engine.player?.isCurrentMediaItemSeekable == true
+            if (binding.seekBar.isEnabled != seekable) binding.seekBar.isEnabled = seekable
+            if (!isScrubbing && sample.durationMs > 0) {
+                val fraction = sample.positionMs.toFloat() / sample.durationMs
+                binding.seekBar.setProgress(fraction)
+                binding.seekBar.setBuffered(sample.bufferedMs.toFloat() / sample.durationMs)
+                updateTimecodeViews(sample.positionMs, (sample.durationMs - sample.positionMs).coerceAtLeast(0L))
+            }
+            if (sample.playbackSpeed != lastDisplayedSpeed) {
+                lastDisplayedSpeed = sample.playbackSpeed
+                binding.buttonSpeed.text = String.format(Locale.US, "%.2g×", sample.playbackSpeed)
+            }
         }
         updateStreamChips(sample)
     }
@@ -1733,7 +2009,14 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         panels.populateAudioPanel(engine, mediaTracks)
 
     private fun populateSubtitlePanel() =
-        panels.populateSubtitlePanel(mediaTracks, subtitleVisibleCount, subtitleSizeSp, subtitlePositionFraction)
+        panels.populateSubtitlePanel(
+            mediaTracks,
+            subtitleVisibleCount,
+            subtitleSizeSp,
+            subtitlePositionFraction,
+            subtitleGlassBackground,
+            engine.subtitlesDisabled,
+        )
 
     private fun populateScalingPanel() =
         panels.populateScalingPanel(scaleMode)
@@ -1784,6 +2067,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         val button = R.id.glass_role_button
         for (id in intArrayOf(
             R.id.buttonBack,
+            R.id.buttonHeadTrack,
             R.id.buttonInspect,
             R.id.buttonMetadata,
             R.id.buttonPlayPause,
@@ -1791,10 +2075,11 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             R.id.buttonForward,
             R.id.buttonMore,
             R.id.buttonSpeed,
-            R.id.centerPlayPause,
+            R.id.buttonDismissError,
         )) {
             findViewById<View>(id)?.tag = button
         }
+        findViewById<View>(R.id.buttonCopyError)?.tag = R.id.glass_role_button_active
         findViewById<View>(R.id.bufferingIndicator)?.tag = R.id.glass_role_panel
         findViewById<View>(R.id.seekFeedback)?.tag = R.id.glass_role_panel
         findViewById<View>(R.id.errorCard)?.tag = R.id.glass_role_panel
@@ -1964,6 +2249,11 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             InspectorSheet.Panel.DECODER -> populateDecoderPanel()
             InspectorSheet.Panel.SUBTITLES -> populateSubtitlePanel()
             InspectorSheet.Panel.AUDIO -> populateAudioPanel()
+            InspectorSheet.Panel.HEAD_TRACKING -> {
+                headTracking.refreshIfNeeded()
+                inspectorSheet.updateHeadTrackingState(headTracking.state)
+                panels.populateHeadTrackingPanel(headTracking.state)
+            }
             InspectorSheet.Panel.SCALING -> populateScalingPanel()
             InspectorSheet.Panel.PLAYBACK -> panels.populatePlaybackPanel(
                 ambientEnabled,
@@ -1989,6 +2279,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         }
         return when (panel) {
             InspectorSheet.Panel.INSPECTION -> {
+                probeRootPanelHdrAsync()
                 val sample = engine.sample()
                 val decoder = sample.videoCodecName
                 val isHwVideo = decoder == "—" || decoder in hardwareDecoderNames
@@ -2012,6 +2303,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                     windowBrightness = window.attributes.screenBrightness,
                     windowColorModeLabel = colorModeLabel,
                     brightnessUnified = android.provider.Settings.System.canWrite(this),
+                    rootPanelHdrSummary = cachedRootHdrSummary,
                 )
             }
 
@@ -2040,6 +2332,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             }
 
             InspectorSheet.Panel.AUDIO -> handleAudioChoice(choice)
+            InspectorSheet.Panel.HEAD_TRACKING -> handleHeadTrackingChoice(choice)
             InspectorSheet.Panel.SUBTITLES -> handleSubtitleChoice(choice)
             InspectorSheet.Panel.SCALING, InspectorSheet.Panel.PLAYBACK -> handleScalingChoice(choice)
             InspectorSheet.Panel.SPEED -> handleSpeedChoice(choice)
@@ -2101,6 +2394,31 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         }
     }
 
+    private fun handleHeadTrackingChoice(choice: InspectorSheet.Choice) {
+        if (choice.range != null) {
+            val dps = choice.value.toFloatOrNull() ?: return
+            settings.headTrackingFollowDegPerSec = dps
+            headTracking.configure(headTracking.state.mode, dps)
+            return
+        }
+        when {
+            choice.value == "ht_recenter" -> {
+                headTracking.recenterNow()
+                Haptics.touch(binding.gestureLayer)
+                showFeedback("Head tracking recentered")
+            }
+
+            choice.value.startsWith("ht_mode_") -> {
+                val raw = choice.value.removePrefix("ht_mode_")
+                settings.headTrackingCenterMode = raw
+                val mode = resolveHeadTrackingMode(raw)
+                headTracking.configure(mode, settings.headTrackingFollowDegPerSec)
+                Haptics.touch(binding.gestureLayer)
+            }
+        }
+        panels.populateHeadTrackingPanel(headTracking.state)
+    }
+
     private fun handleSubtitleChoice(choice: InspectorSheet.Choice) {
         // Slider rows carry a numeric reading rather than one of the fixed action values, so they
         // are matched first. A slider is identified by having a range.
@@ -2128,18 +2446,24 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
             }
 
             choice.value == SUBTITLE_OFF -> {
-                val player = engine.player
-                if (player != null) {
-                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                        .build()
-                }
-                engine.applyPreferredSubtitleLanguage(null)
-                // Turning subtitles off has to forget the exact track too, or the next rebuild would
-                // put the one just dismissed back on screen.
-                engine.clearPreferredTextTrack()
-                Haptics.touch(binding.gestureLayer)
+                engine.setSubtitlesDisabled(true)
+                lastCueText = null
+                lastCueHasBitmap = false
+                binding.glassSubtitleOverlay.setCueText(null, immediate = true)
+                applySubtitleStyle()
             }
+            choice.value == "subtitle_glass_on" -> {
+                subtitleGlassBackground = true
+                settings.subtitleGlassBackground = true
+                applySubtitleStyle()
+            }
+
+            choice.value == "subtitle_glass_off" -> {
+                subtitleGlassBackground = false
+                settings.subtitleGlassBackground = false
+                applySubtitleStyle()
+            }
+
             choice.value == "add_external" -> {
                 pickSubtitle.launch(arrayOf("application/x-subrip", "text/*", "*/*"))
                 return
@@ -2253,7 +2577,9 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
                 engine.applyPreferredAudioTrack(current, mediaUri?.toString())
             }
             MediaTracks.TYPE_TEXT -> {
+                engine.setSubtitlesDisabled(false)
                 val updated = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                     .setOverrideForType(current.toOverride())
                     .build()
                 player.trackSelectionParameters = updated
@@ -2271,6 +2597,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
     }
 
     private fun attachSubtitle(uri: Uri) {
+        engine.setSubtitlesDisabled(false)
         val configuration = MediaItem.SubtitleConfiguration.Builder(uri)
             .setMimeType(mimeTypeForSubtitle(uri))
             .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
@@ -2318,7 +2645,7 @@ class PlayerActivity : AppCompatActivity(), PlayerEngine.Listener, InspectorShee
         if (!inspectorSheet.isOpen) return
         val panel = inspectorSheet.shownPanel
         if (panel == InspectorSheet.Panel.INSPECTION || panel == InspectorSheet.Panel.METADATA) {
-            inspectorSheet.setChoices(panel, emptyList())
+            inspectorSheet.refreshReadout()
         }
     }
 

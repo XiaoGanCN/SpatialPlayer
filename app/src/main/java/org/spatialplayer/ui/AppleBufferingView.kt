@@ -54,6 +54,7 @@ class AppleBufferingView @JvmOverloads constructor(
         showPending = false
         if (!bufferingRequested || !isAttachedToWindow) return@Runnable
         if (visibility != VISIBLE) {
+            GlassBackdrop.wakeVideo(this)
             alpha = 0f
             visibility = VISIBLE
             animate().setListener(null).cancel()

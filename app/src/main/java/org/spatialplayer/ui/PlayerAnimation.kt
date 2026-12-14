@@ -59,6 +59,7 @@ object PlayerAnimation {
     fun show(view: View, durationMs: Long = 160L) {
         stop(view)
         val wasShown = isShown(view)
+        if (!wasShown) GlassBackdrop.wakeVideo(view)
         view.visibility = View.VISIBLE
         view.alpha = 1f
         if (wasShown) return
@@ -121,6 +122,7 @@ object PlayerAnimation {
         val visible = dismissals.containsKey(view) || isShown(view)
         dismissals.remove(view)?.let { view.removeCallbacks(it) }
         stop(view)
+        if (!visible) GlassBackdrop.wakeVideo(view)
         view.animate().setStartDelay(0L)
         view.visibility = View.VISIBLE
         if (visible) {

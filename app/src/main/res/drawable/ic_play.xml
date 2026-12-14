@@ -1,5 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp" android:height="24dp"
-    android:viewportWidth="24" android:viewportHeight="24">
-    <path android:fillColor="#FFF2F4F7" android:pathData="M8,5.5 L19,12 L8,18.5 Z" />
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Optically centered rounded play triangle matching ic_seek_forward/backward geometry. -->
+    <path
+        android:fillColor="#FFF2F4F7"
+        android:pathData="M8.6,5.3 Q7.2,4.5 7.2,6.2 L7.2,17.8 Q7.2,19.5 8.6,18.7 L18.4,13.0 Q19.9,12.0 18.4,11.0 Z" />
 </vector>

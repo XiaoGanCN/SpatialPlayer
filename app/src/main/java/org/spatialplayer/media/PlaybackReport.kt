@@ -32,6 +32,7 @@ object PlaybackReport {
         windowBrightness: Float = -1f,
         windowColorModeLabel: String = "default",
         brightnessUnified: Boolean = false,
+        rootPanelHdrSummary: String? = null,
     ): String = buildString {
         section("HDR MAPPING")
         val color = videoFormat?.colorInfo
@@ -43,9 +44,7 @@ object PlaybackReport {
             !isHardwareVideo -> "HDR degraded (software decoder outputs SDR)"
             !hdr.isHdr -> "HDR stream on SDR display"
             hdr.hdrSdrRatioAvailable && hdr.hdrSdrRatio > 1.05f ->
-                String.format(Locale.US, "Native HDR active (%.2fx brightness headroom)", hdr.hdrSdrRatio)
-            hdr.hdrSdrRatioAvailable ->
-                String.format(Locale.US, "HDR clamped to SDR brightness (%.2fx headroom)", hdr.hdrSdrRatio)
+                String.format(Locale.US, "Native HDR active (%.2fx window headroom)", hdr.hdrSdrRatio)
             else -> "Native HDR SurfaceView active"
         }
         row("status", verdict)
@@ -59,9 +58,10 @@ object PlaybackReport {
             row("mastering peak", staticInfo.mastering)
             row("content light", staticInfo.contentLight)
         }
+        rootPanelHdrSummary?.let { row("panel hbm (root)", it) }
         row(
-            "hdr/sdr headroom",
-            if (hdr.hdrSdrRatioAvailable) String.format(Locale.US, "%.2fx", hdr.hdrSdrRatio) else "unavailable",
+            "ui window ratio",
+            if (hdr.hdrSdrRatioAvailable) String.format(Locale.US, "%.2fx (SDR UI window)", hdr.hdrSdrRatio) else "unavailable",
         )
         row("window color mode", windowColorModeLabel)
         row(
@@ -74,10 +74,10 @@ object PlaybackReport {
         )
         row("hdr conversion", hdr.conversionModeLabel)
         DolbyVisionFallback.lastFormatNote?.let { row("hdr pipeline", it) }
-        if (streamIsHdr && isHardwareVideo && hdr.hdrSdrRatioAvailable && hdr.hdrSdrRatio <= 1.05f) {
-            note("HDR brightness boost is currently 1.0x. Check system brightness, reset manual brightness override in Playback, or check thermal/display HDR mode.")
-        } else if (streamIsHdr && windowBrightness >= 0f) {
+        if (streamIsHdr && windowBrightness >= 0f) {
             note("Manual window brightness override is active; resetting to system auto in Playback may restore full HDR peak luminance.")
+        } else if (streamIsHdr && isHardwareVideo) {
+            note("Android scales HDR peak relative to your SDR brightness slider (up to 5x on Xperia 1 V; ~20%+ SDR slider hits 1000 nits peak).")
         }
 
         section("PLAYBACK")

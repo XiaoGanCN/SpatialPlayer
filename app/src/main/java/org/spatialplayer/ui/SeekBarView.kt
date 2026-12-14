@@ -138,6 +138,15 @@ class SeekBarView @JvmOverloads constructor(
     private val linearInterpolator = android.view.animation.LinearInterpolator()
     private val handleRect = RectF()
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var cachedLensStyle: GlassStyle? = null
+    private var cachedLensRadius = Float.NaN
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE) {
+            progressAnimator?.cancel()
+        }
+    }
 
     private fun startProgressAnimation() {
         val anim = progressAnimator ?: ValueAnimator().apply {
@@ -217,7 +226,11 @@ class SeekBarView @JvmOverloads constructor(
         handleRect.set(playedX-radius*1.4f, centerY-radius, playedX+radius*1.4f, centerY+radius)
         canvas.drawRoundRect(handleRect, radius, radius, thumbPaint)
         if (engagement > .001f && canvas.isHardwareAccelerated && !GlassBackdrop.capturing) {
-            val style = GlassStyle(cornerRadiusPx = radius, blurRadiusPx = 10f, tint = 0x30FFFFFF)
+            val style = cachedLensStyle?.takeIf { cachedLensRadius == radius }
+                ?: GlassStyle(cornerRadiusPx = radius, blurRadiusPx = 10f, tint = 0x30FFFFFF).also {
+                    cachedLensStyle = it
+                    cachedLensRadius = radius
+                }
             val fade = canvas.saveLayerAlpha(handleRect.left-2,handleRect.top-2,handleRect.right+2,handleRect.bottom+2,(engagement*255).toInt())
             lens.draw(canvas,this,GlassOptics.parameters(this,style,engagement,playedX,centerY,handleRect),GlassOptics.margin(style)) { backdrop ->
                 GlassBackdrop.draw(backdrop,this)
